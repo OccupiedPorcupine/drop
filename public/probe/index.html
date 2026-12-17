@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src https://*.supabase.co wss://*.supabase.co https://api.github.com; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Drop: reachability probe</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="probe.css">
+</head>
+<body>
+  <main>
+    <h1>Drop reachability probe</h1>
+    <p class="muted">Any HTTP response counts as reachable. A network or CORS error counts as blocked. Nothing is stored or sent anywhere except the requests listed below.</p>
+
+    <section class="config">
+      <label>Supabase URL <input id="sb-url" type="url" placeholder="https://xxxx.supabase.co" autocomplete="off" spellcheck="false"></label>
+      <label>Anon / publishable key <input id="sb-key" type="text" placeholder="eyJ... or sb_publishable_..." autocomplete="off" spellcheck="false"></label>
+      <div class="buttons">
+        <button id="run" type="button">Run all checks</button>
+        <button id="clip" type="button">Test clipboard write</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>Paste test</h2>
+      <textarea id="paste" rows="3" placeholder="Click here and paste a screenshot (Cmd/Ctrl+V)"></textarea>
+      <img id="paste-preview" alt="" hidden>
+    </section>
+
+    <section>
+      <h2>Results</h2>
+      <table id="table"><tbody></tbody></table>
+    </section>
+
+    <section>
+      <h2>Copyable report</h2>
+      <textarea id="report" rows="18" readonly spellcheck="false"></textarea>
+      <div class="buttons"><button id="copy" type="button">Copy report</button> <span id="copy-status" class="muted"></span></div>
+    </section>
+  </main>
+  <script src="config.js"></script>
+  <script src="probe.js"></script>
+</body>
+</html>
