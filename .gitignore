@@ -1,0 +1,106 @@
+# Build prompt (kept local, never published)
+drop-build-prompt.md
+
+# ---------------------------------------------------------------
+# AI coding agent instructions, memory, history and config
+# ---------------------------------------------------------------
+
+# Claude Code
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+.mcp.json
+
+# OpenAI Codex, OpenCode, Amp and other AGENTS.md readers
+AGENTS.md
+AGENT.md
+.codex/
+.opencode/
+opencode.json
+
+# Gemini CLI
+GEMINI.md
+.gemini/
+
+# Qwen Code
+QWEN.md
+.qwen/
+
+# Cursor
+.cursor/
+.cursorrules
+.cursorignore
+.cursorindexingignore
+
+# GitHub Copilot (instruction and prompt files only; .github/workflows stays tracked)
+.github/copilot-instructions.md
+.github/instructions/
+.github/prompts/
+.github/chatmodes/
+.github/agents/
+*.instructions.md
+*.prompt.md
+*.chatmode.md
+
+# Windsurf
+.windsurf/
+.windsurfrules
+
+# Cline and Roo Code
+.clinerules
+.cline/
+.roo/
+.roomodes
+.roorules
+
+# Continue
+.continue/
+.continuerules
+
+# Aider
+.aider*
+CONVENTIONS.md
+
+# Kiro
+.kiro/
+
+# JetBrains Junie
+.junie/
+
+# Augment
+.augment/
+.augment-guidelines
+
+# Zed
+.rules
+
+# Trae
+.trae/
+
+# Warp, Goose, Crush
+WARP.md
+.goosehints
+CRUSH.md
+.crush/
+
+# Kimi
+.kimi/
+
+# Generic agent folders, chat history, tool output, handoffs
+.agents/
+.agent/
+.specstory/
+.playwright-mcp/
+HANDOFF*.md
+handoff*.md
+
+# ---------------------------------------------------------------
+# Standard Node / Vite
+# ---------------------------------------------------------------
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.log
