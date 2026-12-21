@@ -1,0 +1,33 @@
+import react from '@vitejs/plugin-react'
+import { defineConfig, type Plugin } from 'vite'
+import { SUPABASE_URL } from './src/config.ts'
+
+const supabaseHost = new URL(SUPABASE_URL).host
+
+// GitHub Pages can't send headers, so the CSP goes in a <meta> tag.
+// Build only: the dev server relies on an inline React Refresh preamble.
+const csp = [
+  "default-src 'self'",
+  "script-src 'self'",
+  `connect-src 'self' https://${supabaseHost} wss://${supabaseHost} https://api.github.com`,
+  "img-src 'self' blob: data:",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+].join('; ')
+
+function cspMeta(): Plugin {
+  return {
+    name: 'drop-csp-meta',
+    apply: 'build',
+    transformIndexHtml: () => [
+      { tag: 'meta', attrs: { 'http-equiv': 'Content-Security-Policy', content: csp }, injectTo: 'head-prepend' },
+    ],
+  }
+}
+
+// https://vite.dev/config/
+export default defineConfig({
+  base: '/drop/',
+  plugins: [react(), cspMeta()],
+})
