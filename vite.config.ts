@@ -1,3 +1,4 @@
+import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig, type Plugin } from 'vite'
 import { SUPABASE_URL } from './src/config.ts'
@@ -29,5 +30,5 @@ function cspMeta(): Plugin {
 // https://vite.dev/config/
 export default defineConfig({
   base: '/drop/',
-  plugins: [react(), cspMeta()],
+  plugins: [react(), tailwindcss(), cspMeta()],
 })
