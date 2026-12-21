@@ -1,6 +1,7 @@
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
-import { defineConfig, type Plugin } from 'vite'
+import type { Plugin } from 'vite'
+import { defineConfig } from 'vitest/config'
 import { SUPABASE_URL } from './src/config.ts'
 
 const supabaseHost = new URL(SUPABASE_URL).host
@@ -31,4 +32,8 @@ function cspMeta(): Plugin {
 export default defineConfig({
   base: '/drop/',
   plugins: [react(), tailwindcss(), cspMeta()],
+  test: {
+    environment: 'node',
+    include: ['src/**/*.test.ts'],
+  },
 })
