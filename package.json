@@ -9,9 +9,12 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "gen:types": "npx supabase@latest gen types typescript --local --schema public > src/backend/database.types.ts && npx --yes oxfmt src/backend/database.types.ts",
+    "test:db": "npx supabase@latest test db"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.120.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
