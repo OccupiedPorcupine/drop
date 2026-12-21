@@ -113,7 +113,8 @@ describe('compress', () => {
   it('"Send original" skips image re-encoding entirely', async () => {
     const codec = mockCodec({ dims: { width: 5000, height: 5000 }, encodedSize: 10, webp: true })
     const result = await compress(bigScreenshot, { sendOriginal: true, codec })
-    expect(result).toEqual({ stored: bigScreenshot.data, compression: 'none' })
+    expect(result.compression).toBe('none')
+    expect(result.stored).toBe(bigScreenshot.data) // the very same bytes, untouched
     expect(codec.dimensions).not.toHaveBeenCalled()
   })
 
