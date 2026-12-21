@@ -1,7 +1,7 @@
 // Supabase project used by the probe. Both values are public by design
-// (the anon/publishable key only works within RLS). Leave empty to type
-// them into the page, or pass them in the URL hash: #url=...&key=...
+// (the publishable key only works within RLS). Override with the URL
+// hash (#url=...&key=...) or by typing into the page.
 window.PROBE_CONFIG = {
-  supabaseUrl: '',
-  supabaseKey: '',
+  supabaseUrl: 'https://nrprwwuvkxfnpjmrlnkb.supabase.co',
+  supabaseKey: 'sb_publishable_mBdvF9RODW7y817GOmh8YA_4k-ThNeT',
 };
