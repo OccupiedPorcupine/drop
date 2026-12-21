@@ -1,0 +1,5 @@
+@import 'tailwindcss';
+
+/* Dark mode is class-driven so the app can follow the system setting
+   by default and still offer a manual toggle (Phase 4). */
+@custom-variant dark (&:where(.dark, .dark *));
