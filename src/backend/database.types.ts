@@ -40,6 +40,25 @@ export type Database = {
         };
         Relationships: [];
       };
+      sync_state: {
+        Row: {
+          updated_at: string;
+          user_id: string;
+          version: number;
+        };
+        ComputedFields: never;
+        Insert: {
+          updated_at?: string;
+          user_id: string;
+          version?: number;
+        };
+        Update: {
+          updated_at?: string;
+          user_id?: string;
+          version?: number;
+        };
+        Relationships: [];
+      };
       thread_items: {
         Row: {
           created_at: string;
@@ -132,7 +151,7 @@ export type Database = {
       [_ in never]: never;
     };
     Functions: {
-      [_ in never]: never;
+      set_retention: { Args: { new_days: number }; Returns: number };
     };
     Enums: {
       [_ in never]: never;
