@@ -1,0 +1,87 @@
+// The Backend interface: everything the app needs from a server. The UI
+// and store only ever talk to this, never to Supabase directly. Every
+// byte array here is ciphertext; decryption happens in the store.
+
+import type { Bytes } from '../core/bytes.ts'
+import type { RetentionDays, VaultMeta } from './vaultMeta.ts'
+
+export type ItemKind = 'text' | 'file'
+
+export interface ItemRow {
+  id: string
+  /** ISO timestamps, as the server returns them. */
+  createdAt: string
+  updatedAt: string
+  kind: ItemKind
+  envelope: Bytes
+  chunkCount: number
+  /** Ciphertext bytes in storage (0 for text). */
+  sizeBytes: number
+  /** null = never expires. */
+  expiresAt: string | null
+}
+
+export interface NewItem {
+  id: string
+  kind: ItemKind
+  envelope: Bytes
+  chunkCount: number
+  sizeBytes: number
+}
+
+export interface ThreadRow {
+  id: string
+  createdAt: string
+  nameEnvelope: Bytes
+}
+
+export interface PinRow {
+  threadId: string
+  itemId: string
+}
+
+export type ConnectionStatus = 'live' | 'polling' | 'offline'
+
+/** Change signals. Never trusted for content: the store refetches by id. */
+export type ChangeSignal =
+  | { table: 'items'; op: 'upsert' | 'delete'; id: string }
+  | { table: 'threads'; op: 'upsert' | 'delete'; id: string }
+  | { table: 'pins'; op: 'upsert' | 'delete'; threadId: string; itemId: string }
+  /** Something changed but we don't know what (polling, reconnect): resync. */
+  | { table: 'all' }
+
+export interface Backend {
+  readonly userId: string
+
+  getVaultMeta(): Promise<VaultMeta | null>
+  /** Saves retention and recomputes unpinned files' expiry; returns how many changed. */
+  setRetention(days: RetentionDays): Promise<number>
+
+  /** Newest first. With updatedSince, only rows changed after it. */
+  listItems(options?: { updatedSince?: string }): Promise<ItemRow[]>
+  listItemIds(): Promise<string[]>
+  getItem(id: string): Promise<ItemRow | null>
+  getItems(ids: readonly string[]): Promise<ItemRow[]>
+  insertItem(item: NewItem): Promise<ItemRow>
+  deleteItem(id: string): Promise<void>
+  /** File items whose expires_at has passed. */
+  listExpiredItems(): Promise<{ id: string; chunkCount: number }[]>
+
+  uploadChunk(itemId: string, index: number, ciphertext: Bytes, signal: AbortSignal): Promise<void>
+  downloadChunk(itemId: string, index: number, signal: AbortSignal): Promise<Bytes>
+  removeChunks(itemId: string, chunkCount: number): Promise<void>
+  /** Item ids that have chunk folders in storage (to find orphaned uploads). */
+  listChunkFolders(): Promise<{ itemId: string; createdAt: string | null }[]>
+
+  listThreads(): Promise<ThreadRow[]>
+  upsertThread(id: string, nameEnvelope: Bytes): Promise<void>
+  deleteThread(id: string): Promise<void>
+
+  listPins(): Promise<PinRow[]>
+  pin(threadId: string, itemId: string): Promise<void>
+  unpin(threadId: string, itemId: string): Promise<void>
+
+  /** Change signals plus connection status. Returns an unsubscribe function. */
+  subscribe(onChange: (signal: ChangeSignal) => void, onStatus: (status: ConnectionStatus) => void): () => void
+  status(): ConnectionStatus
+}

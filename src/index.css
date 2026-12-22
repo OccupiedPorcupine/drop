@@ -3,3 +3,42 @@
 /* Dark mode is class-driven so the app can follow the system setting
    by default and still offer a manual toggle (Phase 4). */
 @custom-variant dark (&:where(.dark, .dark *));
+
+/* ------------------------------------------------------------------ */
+/* Markdown in messages                                                */
+/* ------------------------------------------------------------------ */
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown p { margin: 0.35em 0; white-space: pre-wrap; }
+.markdown ul { list-style: disc; padding-left: 1.4em; margin: 0.35em 0; }
+.markdown ol { list-style: decimal; padding-left: 1.6em; margin: 0.35em 0; }
+.markdown li > p { margin: 0; }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4 { font-weight: 600; margin: 0.6em 0 0.3em; }
+.markdown h1 { font-size: 1.25em; }
+.markdown h2 { font-size: 1.15em; }
+.markdown h3 { font-size: 1.05em; }
+.markdown blockquote { border-left: 3px solid var(--color-zinc-400); padding-left: 0.75em; color: var(--color-zinc-500); margin: 0.35em 0; }
+.markdown hr { border-color: var(--color-zinc-300); margin: 0.6em 0; }
+.dark .markdown hr { border-color: var(--color-zinc-700); }
+.markdown :not(pre) > code { font-size: 0.875em; padding: 0.1em 0.35em; border-radius: 0.3em; background: var(--color-zinc-200); }
+.dark .markdown :not(pre) > code { background: var(--color-zinc-800); }
+.markdown pre code { font-size: inherit; background: none; padding: 0; }
+.markdown th, .markdown td { border: 1px solid var(--color-zinc-300); padding: 0.25em 0.6em; text-align: left; }
+.dark .markdown th, .dark .markdown td { border-color: var(--color-zinc-700); }
+.markdown input[type='checkbox'] { margin-right: 0.4em; }
+
+/* Syntax highlighting (highlight.js classes), light then dark. */
+.hljs-comment, .hljs-quote { color: #6a737d; font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-type { color: #d73a49; }
+.hljs-string, .hljs-regexp, .hljs-addition, .hljs-attribute, .hljs-template-tag { color: #032f62; }
+.hljs-number, .hljs-literal, .hljs-symbol, .hljs-bullet { color: #005cc5; }
+.hljs-title, .hljs-section, .hljs-function .hljs-title, .hljs-title.function_ { color: #6f42c1; }
+.hljs-attr, .hljs-variable, .hljs-template-variable, .hljs-name, .hljs-tag { color: #22863a; }
+.hljs-meta, .hljs-deletion { color: #b31d28; }
+.dark .hljs-comment, .dark .hljs-quote { color: #8b949e; }
+.dark .hljs-keyword, .dark .hljs-selector-tag, .dark .hljs-built_in, .dark .hljs-type { color: #ff7b72; }
+.dark .hljs-string, .dark .hljs-regexp, .dark .hljs-addition, .dark .hljs-attribute, .dark .hljs-template-tag { color: #a5d6ff; }
+.dark .hljs-number, .dark .hljs-literal, .dark .hljs-symbol, .dark .hljs-bullet { color: #79c0ff; }
+.dark .hljs-title, .dark .hljs-section, .dark .hljs-function .hljs-title, .dark .hljs-title.function_ { color: #d2a8ff; }
+.dark .hljs-attr, .dark .hljs-variable, .dark .hljs-template-variable, .dark .hljs-name, .dark .hljs-tag { color: #7ee787; }
+.dark .hljs-meta, .dark .hljs-deletion { color: #ffa198; }

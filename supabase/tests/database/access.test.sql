@@ -142,8 +142,9 @@ select throws_ok(
      values ('22222222-2222-2222-2222-222222222222', 'text', '\x01') $$,
   '42501', null, 'cannot insert a row owned by someone else');
 
+-- (On insert the expiry trigger clears it first; on update the check catches it.)
 select throws_ok(
-  $$ insert into public.items (kind, envelope, expires_at) values ('text', '\x01', now()) $$,
+  $$ update public.items set expires_at = now() where kind = 'text' $$,
   '23514', null, 'text items cannot expire');
 
 select throws_ok(
