@@ -35,5 +35,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['src/**/*.test.ts'],
+    // Real crypto over 20 MB files; CI runners are slower than a laptop.
+    testTimeout: 20_000,
   },
 })

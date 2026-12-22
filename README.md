@@ -6,6 +6,33 @@ A private, end-to-end encrypted drop box for moving text, snippets, screenshots 
 - **Backend:** Supabase (Postgres, Realtime, Storage, Auth with TOTP). The project is in Tokyo (`ap-northeast-1`): the new-project form only offered "Asia Pacific".
 - **Crypto:** WebCrypto only (PBKDF2-SHA256 → AES-GCM-256).
 
+## Encryption and what the server can see
+
+All encryption happens in the browser with WebCrypto (`src/core/`).
+
+- **Key:** passphrase → PBKDF2-SHA256, 600,000 iterations, random 16-byte salt → AES-GCM-256. The key is non-extractable and only held in memory. It is never stored on any device or server. A wrong passphrase is detected by decrypting `key_check`, a sealed known constant.
+- **Every encryption** uses a fresh random 96-bit IV and binds its context as additional authenticated data (AAD), so ciphertext can't be moved, swapped or reordered:
+  - item envelope: `item:{id}:envelope`
+  - file chunk: `item:{id}:chunk:{index}:{count}`
+  - thread name: `thread:{id}:name`
+- **Files** are compressed first (gzip for text, WebP or JPEG for large images), then split into 8 MiB chunks. Each chunk is encrypted separately. Downloads are verified against a SHA-256 stored inside the encrypted envelope.
+- **There is no recovery.** A lost passphrase means all data is gone.
+
+**Inside ciphertext (unreadable to Supabase, GitHub or anyone with database access):** message text, file names, MIME types, device labels, thread names, original file hashes and the compression method.
+
+**Visible to the server (metadata exposure):**
+
+| Visible | Where |
+|---|---|
+| That an account exists, its email, and login and TOTP events | Supabase Auth |
+| When each item was created and updated, and when files expire | `items.created_at`, `updated_at`, `expires_at` |
+| Whether an item is text or a file | `items.kind` |
+| Sizes: envelope length (roughly the text length plus file-name length) and the exact file size after compression | `items.envelope`, `size_bytes`, `chunk_count`, Storage object sizes |
+| How many threads exist and which items are pinned to which | `threads`, `thread_items` |
+| IP addresses, user agents and request timing | Supabase and GitHub Pages logs |
+
+The server could also delete data, or replay an older version of a row, but it cannot read or forge content without the passphrase.
+
 ## Development
 
 ```sh
