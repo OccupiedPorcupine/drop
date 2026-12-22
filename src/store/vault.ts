@@ -1,0 +1,661 @@
+// The unlocked vault: decrypted items, threads and pins, uploads and
+// downloads, and every action on them. Lives only in memory, under the
+// unlocked UI; locking discards the whole object (and the key with it).
+
+import type { Backend, ChangeSignal, ConnectionStatus, ItemRow, ThreadRow } from '../backend/types.ts'
+import type { RetentionDays, VaultMeta } from '../backend/vaultMeta.ts'
+import { STORAGE_LIMIT_BYTES } from '../config.ts'
+import { createBrowserImageCodec } from '../core/imageCodec.ts'
+import { openEnvelope, openThreadName, sealEnvelope, sealThreadName, type FileEnvelope } from '../core/envelope.ts'
+import { CancelledError, DropError } from '../core/errors.ts'
+import { utf8 } from '../core/bytes.ts'
+import { downloadFile, MAX_FILE_SIZE, prepareFile, uploadChunks, type DownloadedFile } from '../core/transfer.ts'
+import { isRetryable } from '../backend/supabaseBackend.ts'
+import { createObjectUrl, revokeObjectUrl } from '../session/objectUrls.ts'
+import { formatBytes } from '../ui/format.ts'
+
+export const MAX_TEXT_BYTES = 512 * 1024
+const RETRY = { isRetryable }
+
+interface ItemBase {
+  id: string
+  createdAt: number
+  updatedAt: string
+  /** ms epoch; null = never expires. */
+  expiresAt: number | null
+  sizeBytes: number
+  chunkCount: number
+  deviceLabel: string
+  /** Shown before the server has confirmed it. */
+  pending?: boolean
+}
+
+export interface TextItem extends ItemBase {
+  kind: 'text'
+  text: string
+}
+
+export interface FileItem extends ItemBase {
+  kind: 'file'
+  file: FileEnvelope
+}
+
+/** A row that failed to decrypt or validate. Shown, never silently dropped. */
+export interface BrokenItem extends ItemBase {
+  kind: 'broken'
+  reason: string
+}
+
+export type Item = TextItem | FileItem | BrokenItem
+
+export interface Thread {
+  id: string
+  name: string
+  createdAt: number
+}
+
+export interface Upload {
+  id: string
+  fileName: string
+  size: number
+  threadId: string | null
+  createdAt: number
+  stage: 'queued' | 'preparing' | 'uploading' | 'saving'
+  done: number
+  total: number
+}
+
+export interface Progress {
+  done: number
+  total: number
+}
+
+export interface Toast {
+  id: number
+  message: string
+  tone: 'error' | 'info'
+}
+
+export interface VaultSnapshot {
+  loaded: boolean
+  loadError: string | null
+  /** Newest first. */
+  items: readonly Item[]
+  threads: readonly Thread[]
+  /** itemId -> thread ids it's pinned to. */
+  pins: ReadonlyMap<string, ReadonlySet<string>>
+  uploads: readonly Upload[]
+  downloads: ReadonlyMap<string, Progress>
+  status: ConnectionStatus
+  usedBytes: number
+  retention: RetentionDays
+  toasts: readonly Toast[]
+}
+
+export interface VaultOptions {
+  /** Live view of this device's prefs (a React ref). */
+  prefs: { readonly current: { deviceLabel: string; notifications: boolean } }
+  /** Shows a generic notification; called for remote items while the tab is hidden. */
+  notify?: () => void
+}
+
+const EMPTY_SET: ReadonlySet<string> = new Set()
+
+export class Vault {
+  private readonly backend: Backend
+  private readonly key: CryptoKey
+  private readonly options: VaultOptions
+  private readonly codec = createBrowserImageCodec()
+
+  private items = new Map<string, Item>()
+  private threads = new Map<string, Thread>()
+  private pins = new Map<string, Set<string>>()
+  private uploads = new Map<string, Upload>()
+  private uploadControllers = new Map<string, AbortController>()
+  private downloads = new Map<string, Progress>()
+  private imageUrls = new Map<string, Promise<string>>()
+  private toasts: Toast[] = []
+  private nextToastId = 1
+  private uploadQueue: Promise<void> = Promise.resolve()
+  private retention: RetentionDays
+  private status: ConnectionStatus
+  private loaded = false
+  private loadError: string | null = null
+  private disposed = false
+  private unsubscribe: (() => void) | null = null
+
+  private snapshot: VaultSnapshot
+  private listeners = new Set<() => void>()
+
+  constructor(backend: Backend, key: CryptoKey, meta: VaultMeta, options: VaultOptions) {
+    this.backend = backend
+    this.key = key
+    this.options = options
+    this.retention = meta.retentionDays
+    this.status = backend.status()
+    this.snapshot = this.buildSnapshot()
+  }
+
+  // --- external store plumbing --------------------------------------
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  getSnapshot = (): VaultSnapshot => this.snapshot
+
+  private emit(): void {
+    this.snapshot = this.buildSnapshot()
+    for (const listener of this.listeners) listener()
+  }
+
+  private buildSnapshot(): VaultSnapshot {
+    const items = [...this.items.values()].sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : -1))
+    const threads = [...this.threads.values()].sort((a, b) => a.name.localeCompare(b.name))
+    let usedBytes = 0
+    for (const item of items) usedBytes += item.sizeBytes
+    return {
+      loaded: this.loaded,
+      loadError: this.loadError,
+      items,
+      threads,
+      pins: new Map(this.pins),
+      uploads: [...this.uploads.values()],
+      downloads: new Map(this.downloads),
+      status: this.status,
+      usedBytes,
+      retention: this.retention,
+      toasts: this.toasts,
+    }
+  }
+
+  // --- lifecycle ----------------------------------------------------
+
+  async start(): Promise<void> {
+    this.disposed = false
+    this.unsubscribe = this.backend.subscribe(
+      (signal) => void this.applySignal(signal).catch((e: unknown) => this.toastError(e)),
+      (status) => {
+        this.status = status
+        this.emit()
+      },
+    )
+    try {
+      await this.resync()
+      this.loaded = true
+      this.loadError = null
+    } catch (e) {
+      this.loadError = describe(e)
+    }
+    this.emit()
+  }
+
+  /** Stops updates and forgets everything decrypted. start() can load it all again. */
+  stop(): void {
+    this.disposed = true
+    this.unsubscribe?.()
+    this.unsubscribe = null
+    for (const controller of this.uploadControllers.values()) controller.abort()
+    for (const url of this.imageUrls.values()) void url.then(revokeObjectUrl, () => {})
+    this.items.clear()
+    this.threads.clear()
+    this.pins.clear()
+    this.imageUrls.clear()
+    this.loaded = false
+  }
+
+  /** Full refresh of rows, threads and pins. Decrypts only what changed. */
+  async resync(): Promise<void> {
+    const [rows, threadRows, pinRows] = await Promise.all([
+      this.backend.listItems(),
+      this.backend.listThreads(),
+      this.backend.listPins(),
+    ])
+    if (this.disposed) return
+    const fresh = new Map<string, Item>()
+    await Promise.all(
+      rows.map(async (row) => {
+        const known = this.items.get(row.id)
+        fresh.set(row.id, known && !known.pending && known.updatedAt === row.updatedAt ? known : await this.decryptItem(row))
+      }),
+    )
+    // Keep our own sends that the server hasn't confirmed yet.
+    for (const item of this.items.values()) if (item.pending && !fresh.has(item.id)) fresh.set(item.id, item)
+    for (const id of this.items.keys()) if (!fresh.has(id)) this.forgetImage(id)
+    this.items = fresh
+    this.threads = new Map(await Promise.all(threadRows.map(async (t) => [t.id, await this.decryptThread(t)] as const)))
+    this.pins = new Map()
+    for (const pin of pinRows) this.addPinLocal(pin.threadId, pin.itemId)
+    const meta = await this.backend.getVaultMeta().catch(() => null)
+    if (meta) this.retention = meta.retentionDays
+    this.emit()
+  }
+
+  // --- change signals (Phase 5) -------------------------------------
+
+  async applySignal(signal: ChangeSignal): Promise<void> {
+    if (this.disposed) return
+    switch (signal.table) {
+      case 'all':
+        return this.resync()
+      case 'items': {
+        if (signal.op === 'delete') {
+          if (this.items.delete(signal.id)) {
+            this.pins.delete(signal.id)
+            this.forgetImage(signal.id)
+            this.emit()
+          }
+          return
+        }
+        const isNew = !this.items.has(signal.id) && !this.uploads.has(signal.id)
+        const row = await this.backend.getItem(signal.id)
+        if (!row || this.disposed) return
+        const known = this.items.get(row.id)
+        if (known && !known.pending && known.updatedAt === row.updatedAt) return
+        this.items.set(row.id, await this.decryptItem(row))
+        if (isNew && this.options.prefs.current.notifications && document.visibilityState === 'hidden') {
+          this.options.notify?.()
+        }
+        this.emit()
+        return
+      }
+      case 'threads': {
+        if (signal.op === 'delete') {
+          this.threads.delete(signal.id)
+          for (const set of this.pins.values()) set.delete(signal.id)
+        } else {
+          const rows = await this.backend.listThreads()
+          const row = rows.find((t) => t.id === signal.id)
+          if (row) this.threads.set(row.id, await this.decryptThread(row))
+        }
+        this.emit()
+        return
+      }
+      case 'pins': {
+        if (signal.op === 'delete') this.removePinLocal(signal.threadId, signal.itemId)
+        else this.addPinLocal(signal.threadId, signal.itemId)
+        this.emit()
+        return
+      }
+    }
+  }
+
+  // --- decryption ---------------------------------------------------
+
+  private async decryptItem(row: ItemRow): Promise<Item> {
+    const base: ItemBase = {
+      id: row.id,
+      createdAt: Date.parse(row.createdAt),
+      updatedAt: row.updatedAt,
+      expiresAt: row.expiresAt ? Date.parse(row.expiresAt) : null,
+      sizeBytes: row.sizeBytes,
+      chunkCount: row.chunkCount,
+      deviceLabel: '',
+    }
+    try {
+      const envelope = await openEnvelope(this.key, row.id, row.envelope)
+      if (envelope.kind !== row.kind) throw new DropError('Item kind does not match its envelope')
+      base.deviceLabel = envelope.deviceLabel
+      return envelope.kind === 'text' ? { ...base, kind: 'text', text: envelope.text } : { ...base, kind: 'file', file: envelope }
+    } catch (e) {
+      return { ...base, kind: 'broken', reason: describe(e) }
+    }
+  }
+
+  private async decryptThread(row: ThreadRow): Promise<Thread> {
+    let name: string
+    try {
+      name = await openThreadName(this.key, row.id, row.nameEnvelope)
+    } catch {
+      name = '(unreadable thread)'
+    }
+    return { id: row.id, name, createdAt: Date.parse(row.createdAt) }
+  }
+
+  // --- sending ------------------------------------------------------
+
+  /** Returns false (and shows why) if the text wasn't sent, so the composer can restore it. */
+  async sendText(text: string, threadId: string | null): Promise<boolean> {
+    if (utf8(text).length > MAX_TEXT_BYTES) {
+      this.toast(`Messages can be at most ${formatBytes(MAX_TEXT_BYTES)}. Attach it as a file instead.`)
+      return false
+    }
+    const id = crypto.randomUUID()
+    const deviceLabel = this.options.prefs.current.deviceLabel
+    const pending: TextItem = {
+      id,
+      kind: 'text',
+      text,
+      deviceLabel,
+      createdAt: Date.now(),
+      updatedAt: '',
+      expiresAt: null,
+      sizeBytes: 0,
+      chunkCount: 0,
+      pending: true,
+    }
+    this.items.set(id, pending)
+    if (threadId) this.addPinLocal(threadId, id)
+    this.emit()
+    try {
+      const envelope = await sealEnvelope(this.key, id, { v: 1, kind: 'text', text, deviceLabel })
+      const row = await this.backend.insertItem({ id, kind: 'text', envelope, chunkCount: 0, sizeBytes: 0 })
+      if (threadId) await this.backend.pin(threadId, id)
+      this.items.set(id, { ...pending, createdAt: Date.parse(row.createdAt), updatedAt: row.updatedAt, pending: false })
+      this.emit()
+      return true
+    } catch (e) {
+      this.items.delete(id)
+      if (threadId) this.removePinLocal(threadId, id)
+      this.toastError(e, 'Couldn’t send')
+      return false
+    }
+  }
+
+  /** Queues files; they're prepared and uploaded one at a time to bound memory. */
+  sendFiles(files: readonly File[], options: { sendOriginal: boolean; threadId: string | null }): void {
+    for (const file of files) {
+      const id = crypto.randomUUID()
+      const controller = new AbortController()
+      this.uploads.set(id, {
+        id,
+        fileName: file.name || 'untitled',
+        size: file.size,
+        threadId: options.threadId,
+        createdAt: Date.now(),
+        stage: 'queued',
+        done: 0,
+        total: file.size,
+      })
+      this.uploadControllers.set(id, controller)
+      this.uploadQueue = this.uploadQueue.then(() => this.uploadOne(id, file, options, controller.signal))
+    }
+    this.emit()
+  }
+
+  cancelUpload(id: string): void {
+    this.uploadControllers.get(id)?.abort()
+  }
+
+  private updateUpload(id: string, patch: Partial<Upload>): void {
+    const upload = this.uploads.get(id)
+    if (!upload) return
+    this.uploads.set(id, { ...upload, ...patch })
+    this.emit()
+  }
+
+  private reservedBytes(exceptId: string): number {
+    let total = 0
+    for (const upload of this.uploads.values()) {
+      if (upload.id !== exceptId && (upload.stage === 'uploading' || upload.stage === 'saving')) total += upload.total
+    }
+    return total
+  }
+
+  private async uploadOne(
+    id: string,
+    file: File,
+    options: { sendOriginal: boolean; threadId: string | null },
+    signal: AbortSignal,
+  ): Promise<void> {
+    let chunksMayExist = false
+    let chunkCount = 0
+    try {
+      if (signal.aborted || this.disposed) throw new CancelledError()
+      if (file.size > MAX_FILE_SIZE) throw new DropError(`${file.name} is over the ${formatBytes(MAX_FILE_SIZE)} limit`)
+      this.updateUpload(id, { stage: 'preparing' })
+      const prepared = await prepareFile(file, {
+        deviceLabel: this.options.prefs.current.deviceLabel,
+        sendOriginal: options.sendOriginal,
+        codec: this.codec,
+      })
+      if (signal.aborted || this.disposed) throw new CancelledError()
+
+      const used = this.buildSnapshot().usedBytes + this.reservedBytes(id)
+      if (used + prepared.encryptedSize > STORAGE_LIMIT_BYTES) {
+        const left = Math.max(0, STORAGE_LIMIT_BYTES - used)
+        throw new DropError(
+          `Not enough space for ${file.name}: it needs ${formatBytes(prepared.encryptedSize)} and ${formatBytes(left)} is left`,
+        )
+      }
+
+      chunkCount = prepared.chunkCount
+      chunksMayExist = true
+      this.updateUpload(id, { stage: 'uploading', done: 0, total: prepared.stored.length })
+      await uploadChunks(this.key, id, prepared, (i, ct, s) => this.backend.uploadChunk(id, i, ct, s), {
+        signal,
+        retry: RETRY,
+        onProgress: (done, total) => this.updateUpload(id, { done, total }),
+      })
+
+      this.updateUpload(id, { stage: 'saving' })
+      const envelope = await sealEnvelope(this.key, id, prepared.envelope)
+      let row = await this.backend.insertItem({
+        id,
+        kind: 'file',
+        envelope,
+        chunkCount: prepared.chunkCount,
+        sizeBytes: prepared.encryptedSize,
+      })
+      chunksMayExist = false // the row owns them now
+      if (options.threadId) {
+        await this.backend.pin(options.threadId, id).catch((e: unknown) => this.toastError(e, 'Sent, but couldn’t pin'))
+        row = (await this.backend.getItem(id)) ?? row
+        this.addPinLocal(options.threadId, id)
+      }
+      if (!this.disposed) this.items.set(id, await this.decryptItem(row))
+    } catch (e) {
+      if (!(e instanceof CancelledError)) this.toastError(e, 'Upload failed')
+      if (chunksMayExist) await this.backend.removeChunks(id, chunkCount).catch(() => {})
+    } finally {
+      this.uploads.delete(id)
+      this.uploadControllers.delete(id)
+      this.emit()
+    }
+  }
+
+  // --- reading files ------------------------------------------------
+
+  async fetchFile(item: FileItem): Promise<DownloadedFile> {
+    this.downloads.set(item.id, { done: 0, total: item.file.storedSize })
+    this.emit()
+    try {
+      return await downloadFile(
+        this.key,
+        item.id,
+        item.chunkCount,
+        item.file,
+        (i, s) => this.backend.downloadChunk(item.id, i, s),
+        {
+          retry: RETRY,
+          onProgress: (done, total) => {
+            this.downloads.set(item.id, { done, total })
+            this.emit()
+          },
+        },
+      )
+    } finally {
+      this.downloads.delete(item.id)
+      this.emit()
+    }
+  }
+
+  /** Decrypts an image once per unlock; the object URL is revoked on lock or delete. */
+  imageUrl(item: FileItem): Promise<string> {
+    let url = this.imageUrls.get(item.id)
+    if (!url) {
+      url = this.fetchFile(item).then((f) => createObjectUrl(new Blob([f.bytes], { type: f.mime })))
+      url.catch(() => this.imageUrls.delete(item.id))
+      this.imageUrls.set(item.id, url)
+    }
+    return url
+  }
+
+  private forgetImage(id: string): void {
+    const url = this.imageUrls.get(id)
+    if (url) void url.then(revokeObjectUrl, () => {})
+    this.imageUrls.delete(id)
+  }
+
+  // --- item actions -------------------------------------------------
+
+  async deleteItem(id: string): Promise<void> {
+    const item = this.items.get(id)
+    if (!item) return
+    try {
+      // Chunks first: a row without chunks is visible and fails cleanly,
+      // but chunks without a row would be invisible forever.
+      if (item.chunkCount > 0) await this.backend.removeChunks(id, item.chunkCount)
+      await this.backend.deleteItem(id)
+      this.items.delete(id)
+      this.pins.delete(id)
+      this.forgetImage(id)
+      this.emit()
+    } catch (e) {
+      this.toastError(e, 'Couldn’t delete')
+    }
+  }
+
+  /** Makes the item's pins exactly `threadIds`. */
+  async setItemThreads(itemId: string, threadIds: readonly string[]): Promise<void> {
+    const current = this.pins.get(itemId) ?? EMPTY_SET
+    const wanted = new Set(threadIds)
+    try {
+      for (const threadId of wanted) {
+        if (!current.has(threadId)) {
+          await this.backend.pin(threadId, itemId)
+          this.addPinLocal(threadId, itemId)
+        }
+      }
+      for (const threadId of [...current]) {
+        if (!wanted.has(threadId)) {
+          await this.backend.unpin(threadId, itemId)
+          this.removePinLocal(threadId, itemId)
+        }
+      }
+      await this.refreshItem(itemId) // expiry changes server-side
+    } catch (e) {
+      this.toastError(e, 'Couldn’t update pins')
+    }
+    this.emit()
+  }
+
+  async unpin(threadId: string, itemId: string): Promise<void> {
+    try {
+      await this.backend.unpin(threadId, itemId)
+      this.removePinLocal(threadId, itemId)
+      await this.refreshItem(itemId)
+    } catch (e) {
+      this.toastError(e, 'Couldn’t unpin')
+    }
+    this.emit()
+  }
+
+  private async refreshItem(id: string): Promise<void> {
+    const row = await this.backend.getItem(id)
+    if (row && !this.disposed) this.items.set(id, await this.decryptItem(row))
+  }
+
+  private addPinLocal(threadId: string, itemId: string): void {
+    let set = this.pins.get(itemId)
+    if (!set) this.pins.set(itemId, (set = new Set()))
+    set.add(threadId)
+  }
+
+  private removePinLocal(threadId: string, itemId: string): void {
+    const set = this.pins.get(itemId)
+    if (!set) return
+    set.delete(threadId)
+    if (set.size === 0) this.pins.delete(itemId)
+  }
+
+  // --- threads ------------------------------------------------------
+
+  async createThread(name: string): Promise<string | null> {
+    const id = crypto.randomUUID()
+    try {
+      await this.backend.upsertThread(id, await sealThreadName(this.key, id, name))
+      this.threads.set(id, { id, name, createdAt: Date.now() })
+      this.emit()
+      return id
+    } catch (e) {
+      this.toastError(e, 'Couldn’t create the thread')
+      return null
+    }
+  }
+
+  async renameThread(id: string, name: string): Promise<void> {
+    const thread = this.threads.get(id)
+    if (!thread) return
+    try {
+      await this.backend.upsertThread(id, await sealThreadName(this.key, id, name))
+      this.threads.set(id, { ...thread, name })
+      this.emit()
+    } catch (e) {
+      this.toastError(e, 'Couldn’t rename the thread')
+    }
+  }
+
+  /** Unpins everything from it (the database restores their expiry) and deletes it. */
+  async deleteThread(id: string): Promise<void> {
+    try {
+      await this.backend.deleteThread(id)
+      this.threads.delete(id)
+      const affected: string[] = []
+      for (const [itemId, set] of this.pins) if (set.has(id)) affected.push(itemId)
+      for (const itemId of affected) this.removePinLocal(id, itemId)
+      await Promise.all(affected.map((itemId) => this.refreshItem(itemId)))
+      this.emit()
+    } catch (e) {
+      this.toastError(e, 'Couldn’t delete the thread')
+    }
+  }
+
+  // --- retention ----------------------------------------------------
+
+  /** Unpinned files a retention change would recompute. */
+  unpinnedFileCount(): number {
+    let count = 0
+    for (const item of this.items.values()) if (item.kind === 'file' && !this.pins.has(item.id)) count++
+    return count
+  }
+
+  async setRetention(days: RetentionDays): Promise<void> {
+    try {
+      await this.backend.setRetention(days)
+      this.retention = days
+      await this.resync()
+    } catch (e) {
+      this.toastError(e, 'Couldn’t change retention')
+    }
+  }
+
+  // --- toasts -------------------------------------------------------
+
+  toast(message: string, tone: Toast['tone'] = 'error'): void {
+    const toast = { id: this.nextToastId++, message, tone }
+    this.toasts = [...this.toasts, toast].slice(-4)
+    this.emit()
+    window.setTimeout(() => this.dismissToast(toast.id), tone === 'error' ? 8000 : 4000)
+  }
+
+  dismissToast(id: number): void {
+    this.toasts = this.toasts.filter((t) => t.id !== id)
+    this.emit()
+  }
+
+  toastError(error: unknown, prefix?: string): void {
+    const message = describe(error)
+    this.toast(prefix ? `${prefix}: ${message}` : message)
+  }
+}
+
+/** User-facing error text. Never includes plaintext (our errors don't carry any). */
+export function describe(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message
+  if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') {
+    return error.message
+  }
+  return 'Something went wrong'
+}
