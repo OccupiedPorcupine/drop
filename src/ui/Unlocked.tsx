@@ -2,6 +2,7 @@
 // so unmounting this (lock or sign-out) drops all of it.
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
+import { LiveSync } from '../backend/liveSync.ts'
 import { SupabaseBackend } from '../backend/supabaseBackend.ts'
 import type { DropSupabase } from '../backend/supabase.ts'
 import type { VaultMeta } from '../backend/vaultMeta.ts'
@@ -66,6 +67,7 @@ export function Unlocked({
 
   const [vault] = useState(() => {
     const backend = new SupabaseBackend(session.supabase, session.userId)
+    backend.attachLive(new LiveSync(session.supabase, session.userId))
     return new Vault(backend, session.key, session.meta, { prefs: prefsRef, notify: notifyGeneric })
   })
   useEffect(() => {

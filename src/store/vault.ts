@@ -120,6 +120,10 @@ export class Vault {
   private retention: RetentionDays
   private status: ConnectionStatus
   private loaded = false
+  /** Newest updated_at seen from the server: where incremental catch-ups start. */
+  private lastSeen: string | null = null
+  private catchUpRunning: Promise<void> | null = null
+  private catchUpAgain = false
   private loadError: string | null = null
   private disposed = false
   private unsubscribe: (() => void) | null = null
@@ -224,6 +228,7 @@ export class Vault {
     for (const item of this.items.values()) if (item.pending && !fresh.has(item.id)) fresh.set(item.id, item)
     for (const id of this.items.keys()) if (!fresh.has(id)) this.forgetImage(id)
     this.items = fresh
+    for (const row of rows) this.noteSeen(row.updatedAt)
     this.threads = new Map(await Promise.all(threadRows.map(async (t) => [t.id, await this.decryptThread(t)] as const)))
     this.pins = new Map()
     for (const pin of pinRows) this.addPinLocal(pin.threadId, pin.itemId)
@@ -232,13 +237,89 @@ export class Vault {
     this.emit()
   }
 
-  // --- change signals (Phase 5) -------------------------------------
+  private noteSeen(updatedAt: string): void {
+    // PostgREST always returns the same ISO format (UTC offset), so strings compare in order.
+    if (updatedAt && (this.lastSeen === null || updatedAt > this.lastSeen)) this.lastSeen = updatedAt
+  }
+
+  /**
+   * Incremental refresh: rows changed since lastSeen (with a minute of
+   * overlap for transactions that committed late), a count to notice
+   * deletes (ids are only listed when it disagrees), threads and pins.
+   * Concurrent calls coalesce into one follow-up run.
+   */
+  catchUp(): Promise<void> {
+    if (this.catchUpRunning) {
+      this.catchUpAgain = true
+      return this.catchUpRunning
+    }
+    const run = async () => {
+      do {
+        this.catchUpAgain = false
+        await this.catchUpOnce()
+      } while (this.catchUpAgain && !this.disposed)
+    }
+    this.catchUpRunning = run().finally(() => {
+      this.catchUpRunning = null
+    })
+    return this.catchUpRunning
+  }
+
+  private async catchUpOnce(): Promise<void> {
+    if (!this.loaded || this.lastSeen === null) return this.resync()
+    const since = new Date(Date.parse(this.lastSeen) - 60_000).toISOString()
+    const [rows, count, threadRows, pinRows, meta] = await Promise.all([
+      this.backend.listItems({ updatedSince: since }),
+      this.backend.countItems(),
+      this.backend.listThreads(),
+      this.backend.listPins(),
+      this.backend.getVaultMeta().catch(() => null),
+    ])
+    if (this.disposed) return
+    let arrivedFromElsewhere = 0
+    for (const row of rows) {
+      this.noteSeen(row.updatedAt)
+      const known = this.items.get(row.id)
+      if (known && !known.pending && known.updatedAt === row.updatedAt) continue
+      if (!known && !this.uploads.has(row.id)) arrivedFromElsewhere++
+      this.items.set(row.id, await this.decryptItem(row))
+    }
+    const confirmed = [...this.items.values()].filter((i) => !i.pending).length
+    if (confirmed !== count) {
+      // Something was deleted elsewhere (or we're missing rows): reconcile by id.
+      const ids = new Set(await this.backend.listItemIds())
+      for (const [id, item] of this.items) {
+        if (!item.pending && !ids.has(id)) {
+          this.items.delete(id)
+          this.forgetImage(id)
+        }
+      }
+      const missing = [...ids].filter((id) => !this.items.has(id))
+      for (const row of await this.backend.getItems(missing)) {
+        this.noteSeen(row.updatedAt)
+        if (!this.uploads.has(row.id)) arrivedFromElsewhere++
+        this.items.set(row.id, await this.decryptItem(row))
+      }
+    }
+    this.threads = new Map(await Promise.all(threadRows.map(async (t) => [t.id, await this.decryptThread(t)] as const)))
+    this.pins = new Map()
+    for (const pin of pinRows) this.addPinLocal(pin.threadId, pin.itemId)
+    if (meta) this.retention = meta.retentionDays
+    if (arrivedFromElsewhere > 0) this.maybeNotify()
+    this.emit()
+  }
+
+  private maybeNotify(): void {
+    if (this.options.prefs.current.notifications && document.visibilityState === 'hidden') this.options.notify?.()
+  }
+
+  // --- change signals -----------------------------------------------
 
   async applySignal(signal: ChangeSignal): Promise<void> {
     if (this.disposed) return
     switch (signal.table) {
       case 'all':
-        return this.resync()
+        return this.catchUp()
       case 'items': {
         if (signal.op === 'delete') {
           if (this.items.delete(signal.id)) {
@@ -253,10 +334,9 @@ export class Vault {
         if (!row || this.disposed) return
         const known = this.items.get(row.id)
         if (known && !known.pending && known.updatedAt === row.updatedAt) return
+        this.noteSeen(row.updatedAt)
         this.items.set(row.id, await this.decryptItem(row))
-        if (isNew && this.options.prefs.current.notifications && document.visibilityState === 'hidden') {
-          this.options.notify?.()
-        }
+        if (isNew) this.maybeNotify()
         this.emit()
         return
       }
@@ -653,6 +733,14 @@ export class Vault {
 
 /** User-facing error text. Never includes plaintext (our errors don't carry any). */
 export function describe(error: unknown): string {
+  // fetch() network failures: Chrome, Firefox and Safari word them differently.
+  if (error instanceof TypeError && /fetch|network|load failed/i.test(error.message)) {
+    return 'Can’t reach the server. Check your connection.'
+  }
+  const message = (error as { message?: unknown } | null)?.message
+  if (typeof message === 'string' && /Failed to fetch|NetworkError|Load failed/i.test(message)) {
+    return 'Can’t reach the server. Check your connection.'
+  }
   if (error instanceof Error && error.message) return error.message
   if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') {
     return error.message

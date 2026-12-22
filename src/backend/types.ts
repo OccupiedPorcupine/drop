@@ -47,7 +47,7 @@ export type ChangeSignal =
   | { table: 'items'; op: 'upsert' | 'delete'; id: string }
   | { table: 'threads'; op: 'upsert' | 'delete'; id: string }
   | { table: 'pins'; op: 'upsert' | 'delete'; threadId: string; itemId: string }
-  /** Something changed but we don't know what (polling, reconnect): resync. */
+  /** Something may have changed (polling, reconnect, tab visible): catch up. */
   | { table: 'all' }
 
 export interface Backend {
@@ -60,6 +60,8 @@ export interface Backend {
   /** Newest first. With updatedSince, only rows changed after it. */
   listItems(options?: { updatedSince?: string }): Promise<ItemRow[]>
   listItemIds(): Promise<string[]>
+  /** Row count only (cheap): lets a catch-up notice deletes without listing ids. */
+  countItems(): Promise<number>
   getItem(id: string): Promise<ItemRow | null>
   getItems(ids: readonly string[]): Promise<ItemRow[]>
   insertItem(item: NewItem): Promise<ItemRow>
