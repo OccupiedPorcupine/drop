@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { authStage, signIn, signOut, startTotpEnrollment, verifyTotp, type TotpEnrollment } from './backend/auth.ts'
 import { clearSessions, moveSession, sessionStorageFor, supabaseFor } from './backend/supabase.ts'
 import { createVaultMeta, getVaultMeta, type RetentionDays, type VaultMeta } from './backend/vaultMeta.ts'
@@ -17,8 +17,13 @@ import {
   VaultSetupScreen,
 } from './ui/AuthScreens.tsx'
 import { errorMessage } from './ui/kit.tsx'
-import { Unlocked, type UnlockedSession } from './ui/Unlocked.tsx'
+import type { UnlockedSession } from './ui/Unlocked.tsx'
 import { useApplyTheme } from './ui/theme.ts'
+
+// The unlocked UI (markdown, syntax highlighting) is its own chunk: the
+// login and lock screens don't need it. Prefetched once we're past login.
+const loadUnlocked = () => import('./ui/Unlocked.tsx')
+const Unlocked = lazy(() => loadUnlocked().then((m) => ({ default: m.Unlocked })))
 
 export function App() {
   const [prefs, setPrefsState] = useState<DevicePrefs | null>(() => loadPrefs())
@@ -160,6 +165,7 @@ function Gate({ prefs, onPrefsChange }: { prefs: DevicePrefs; onPrefsChange: (p:
         <LoadingScreen label="Preparing authenticator setup…" />
       )
     case 'vault-setup':
+      void loadUnlocked()
       return (
         <VaultSetupScreen
           onCreate={async (passphrase: string, retention: RetentionDays) => {
@@ -179,6 +185,7 @@ function Gate({ prefs, onPrefsChange }: { prefs: DevicePrefs; onPrefsChange: (p:
         />
       )
     case 'locked':
+      void loadUnlocked()
       return (
         <UnlockScreen
           onUnlock={async (passphrase) => {
@@ -191,6 +198,10 @@ function Gate({ prefs, onPrefsChange }: { prefs: DevicePrefs; onPrefsChange: (p:
         />
       )
     case 'unlocked':
-      return <Unlocked session={state.session} prefs={prefs} onPrefsChange={onPrefsChange} onLock={lock} onSignOut={doSignOut} />
+      return (
+        <Suspense fallback={<LoadingScreen />}>
+          <Unlocked session={state.session} prefs={prefs} onPrefsChange={onPrefsChange} onLock={lock} onSignOut={doSignOut} />
+        </Suspense>
+      )
   }
 }

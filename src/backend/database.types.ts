@@ -151,6 +151,13 @@ export type Database = {
       [_ in never]: never;
     };
     Functions: {
+      expired_items: {
+        Args: Record<PropertyKey, never>;
+        Returns: {
+          chunk_count: number;
+          id: string;
+        }[];
+      };
       set_retention: { Args: { new_days: number }; Returns: number };
     };
     Enums: {

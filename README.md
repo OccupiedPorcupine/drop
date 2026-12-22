@@ -6,6 +6,20 @@ A private, end-to-end encrypted drop box for moving text, snippets, screenshots 
 - **Backend:** Supabase (Postgres, Realtime, Storage, Auth with TOTP). The project is in Tokyo (`ap-northeast-1`): the new-project form only offered "Asia Pacific".
 - **Crypto:** WebCrypto only (PBKDF2-SHA256 → AES-GCM-256).
 
+## Using it
+
+1. **First visit in a browser:** say whether the device is **trusted** (your own Mac or phone: stays signed in) or **untrusted** (a machine you don't control: closing the tab signs out), and give it a label like "Mac" or "Dev box".
+2. **Sign in** with email and password, then the 6-digit code from your authenticator app. The first sign-in sets the authenticator up by showing a QR code.
+3. **Unlock** with your passphrase. The very first unlock creates it. **A lost passphrase means all data is gone.**
+4. **Send:**
+   - Type and press Enter; Shift+Enter adds a new line. Markdown and code blocks render, and pasted code without fences is shown as code.
+   - Paste a screenshot, drag files in, or use the paperclip. Large images are re-encoded to WebP (JPEG on Safari) unless you tick "Send original".
+5. **Threads** are pinboards. The Inbox shows everything; a thread shows only what's pinned to it, and one item can be pinned to several. Sending while viewing a thread pins to it.
+6. **Expiry:** unpinned files expire after the retention period (30 days by default; also 7, 90 or forever, in Settings). Pinned files and text never expire. Whichever device is open deletes expired files: on unlock and every 6 hours.
+7. **Locking:** double-tap Esc, press Lock, or leave the app idle for 120 minutes (configurable). Content also blurs when the window loses focus.
+
+The pill next to the title shows **Live** (websocket), **Polling** (websocket blocked: checks every 2 s) or **Offline**.
+
 ## Encryption and what the server can see
 
 All encryption happens in the browser with WebCrypto (`src/core/`).
@@ -54,6 +68,8 @@ Everything the backend needs lives in `supabase/migrations/`, so it can be rebui
 | `…000100_tables.sql` | `vault_meta`, `items`, `threads`, `thread_items`; grants; RLS |
 | `…000200_storage.sql` | private `blobs` bucket (10 MB object limit) and its storage policies |
 | `…000300_realtime.sql` | publishes `items`, `threads`, `thread_items` to Realtime |
+| `…000100_expiry_and_sync.sql` | file expiry computed in the database (on insert, pin, unpin and thread delete); `set_retention()`; the `sync_state` change counter that polling reads |
+| `…000200_expired_items.sql` | `expired_items()`: which files have expired, by the database's clock rather than the device's |
 
 Every RLS policy, on tables and on storage, requires the row (or the storage folder) to belong to the caller **and** the session to be `aal2` (password + TOTP). A password-only session can read or write nothing.
 
@@ -61,8 +77,8 @@ Every RLS policy, on tables and on storage, requires the row (or the storage fol
 
 ```sh
 npx supabase login
-npx supabase link --project-ref nrprwwuvkxfnpjmrlnkb   # asks for the database password
-npx supabase db push
+npx supabase link --project-ref nrprwwuvkxfnpjmrlnkb
+npx supabase db push --remote   # the CLI targets the local stack unless told otherwise
 ```
 
 ### Testing the access rules locally (needs Docker)
@@ -74,6 +90,23 @@ npx supabase stop
 ```
 
 The tests simulate sessions by setting JWT claims, so they need no keys. The `service_role` key is never used by this app and must never be committed.
+
+### Running the app against the local stack
+
+With the stack running, put the local URL and the local **publishable** key (from `npx supabase status`) in `.env.local`, which is gitignored:
+
+```sh
+VITE_SUPABASE_URL=http://127.0.0.1:55321
+VITE_SUPABASE_KEY=sb_publishable_…
+```
+
+`npm run dev` then uses the local stack. Production builds ignore these and always use the hosted project. The local config uses ports 553xx so it doesn't clash with other Supabase projects on the same machine.
+
+## How live updates work
+
+- **Live:** Supabase Realtime `postgres_changes` on items, threads and pins. Events are treated as signals: the app refetches the row by id rather than trusting the payload.
+- **Fallback:** if the websocket hasn't joined within 5 s, or drops 3 times in 2 minutes, the app polls. Every 2 s it reads one tiny row (`sync_state.version`, bumped by a trigger on every change). Only when that moves does it fetch rows changed since the last one it saw, plus a row count to notice deletes. It goes back to Live once the websocket has held for 30 s.
+- **Catch-up** runs after every (re)connect, when the tab becomes visible, and when the network returns.
 
 ## Reachability probe
 

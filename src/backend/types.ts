@@ -66,7 +66,7 @@ export interface Backend {
   getItems(ids: readonly string[]): Promise<ItemRow[]>
   insertItem(item: NewItem): Promise<ItemRow>
   deleteItem(id: string): Promise<void>
-  /** File items whose expires_at has passed. */
+  /** File items whose expires_at has passed (by the server's clock). */
   listExpiredItems(): Promise<{ id: string; chunkCount: number }[]>
 
   uploadChunk(itemId: string, index: number, ciphertext: Bytes, signal: AbortSignal): Promise<void>
@@ -74,6 +74,8 @@ export interface Backend {
   removeChunks(itemId: string, chunkCount: number): Promise<void>
   /** Item ids that have chunk folders in storage (to find orphaned uploads). */
   listChunkFolders(): Promise<{ itemId: string; createdAt: string | null }[]>
+  /** One item's chunk objects, named by index. */
+  listChunks(itemId: string): Promise<{ name: string; createdAt: string | null }[]>
 
   listThreads(): Promise<ThreadRow[]>
   upsertThread(id: string, nameEnvelope: Bytes): Promise<void>
