@@ -58,7 +58,7 @@ export class SupabaseBackend implements Backend {
     this.userId = userId
   }
 
-  /** Phase 5 plugs the realtime/polling engine in here. */
+  /** The realtime/polling engine (liveSync.ts) plugs in here. */
   attachLive(live: { subscribe: Backend['subscribe']; status: () => ConnectionStatus }): void {
     this.live = live
   }
@@ -105,6 +105,12 @@ export class SupabaseBackend implements Backend {
       ids.push(...(data ?? []).map((r) => r.id))
       if (!data || data.length < PAGE) return ids
     }
+  }
+
+  async countItems(): Promise<number> {
+    const { count, error } = await this.supabase.from('items').select('id', { count: 'exact', head: true })
+    check(error)
+    return count ?? 0
   }
 
   async getItem(id: string): Promise<ItemRow | null> {
