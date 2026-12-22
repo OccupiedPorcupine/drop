@@ -13,6 +13,7 @@ import { downloadFile, MAX_FILE_SIZE, prepareFile, uploadChunks, type Downloaded
 import { isRetryable } from '../backend/supabaseBackend.ts'
 import { createObjectUrl, revokeObjectUrl } from '../session/objectUrls.ts'
 import { formatBytes } from '../ui/format.ts'
+import { CLEANUP_INTERVAL_MS, runCleanup } from './cleanup.ts'
 
 export const MAX_TEXT_BYTES = 512 * 1024
 const RETRY = { isRetryable }
@@ -124,6 +125,7 @@ export class Vault {
   private lastSeen: string | null = null
   private catchUpRunning: Promise<void> | null = null
   private catchUpAgain = false
+  private cleanupTimer: number | undefined
   private loadError: string | null = null
   private disposed = false
   private unsubscribe: (() => void) | null = null
@@ -193,11 +195,34 @@ export class Vault {
       this.loadError = describe(e)
     }
     this.emit()
+    if (this.loaded && !this.disposed) {
+      void this.cleanup()
+      window.clearInterval(this.cleanupTimer)
+      this.cleanupTimer = window.setInterval(() => void this.cleanup(), CLEANUP_INTERVAL_MS)
+    }
+  }
+
+  /** Retention cleanup: expired files and abandoned uploads. Quiet unless something fails. */
+  async cleanup(): Promise<void> {
+    if (this.disposed) return
+    try {
+      const result = await runCleanup(this.backend)
+      if (this.disposed) return
+      for (const id of result.expired) {
+        this.items.delete(id)
+        this.pins.delete(id)
+        this.forgetImage(id)
+      }
+      if (result.expired.length > 0) this.emit()
+    } catch {
+      // Offline or similar: the next run (or the next unlock) tries again.
+    }
   }
 
   /** Stops updates and forgets everything decrypted. start() can load it all again. */
   stop(): void {
     this.disposed = true
+    window.clearInterval(this.cleanupTimer)
     this.unsubscribe?.()
     this.unsubscribe = null
     for (const controller of this.uploadControllers.values()) controller.abort()

@@ -2,7 +2,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(17);
+select plan(20);
 
 insert into auth.users (id, email, aud, role) values
   ('33333333-3333-3333-3333-333333333333', 'me3@example.test', 'authenticated', 'authenticated'),
@@ -100,6 +100,20 @@ select is((select count(*)::int from public.sync_state), 0, 'aal1 cannot read sy
 
 select pg_temp.login('44444444-4444-4444-4444-444444444444', 'aal2');
 select throws_ok($$ select public.set_retention(7) $$, '42501', null, 'set_retention fails without a vault of your own');
+
+-- expired_items: by the database clock, own rows only, aal2 only.
+select pg_temp.login('33333333-3333-3333-3333-333333333333', 'aal2');
+update public.items set expires_at = now() - interval '1 minute' where id = 'aaaaaaaa-0000-0000-0000-000000000001';
+select set_eq(
+  $$ select id from public.expired_items() $$,
+  array['aaaaaaaa-0000-0000-0000-000000000001'::uuid],
+  'expired_items lists files past their expiry');
+
+select pg_temp.login('44444444-4444-4444-4444-444444444444', 'aal2');
+select is((select count(*)::int from public.expired_items()), 0, 'expired_items never shows another user''s files');
+
+select pg_temp.login('33333333-3333-3333-3333-333333333333', 'aal1');
+select is((select count(*)::int from public.expired_items()), 0, 'expired_items returns nothing at aal1');
 
 select * from finish();
 rollback;

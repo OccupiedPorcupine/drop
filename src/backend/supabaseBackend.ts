@@ -153,13 +153,9 @@ export class SupabaseBackend implements Backend {
     check(error)
   }
 
+  /** Judged by the database's clock (expired_items()), never this device's. */
   async listExpiredItems(): Promise<{ id: string; chunkCount: number }[]> {
-    const { data, error } = await this.supabase
-      .from('items')
-      .select('id, chunk_count')
-      .eq('kind', 'file')
-      .lt('expires_at', new Date().toISOString())
-      .limit(PAGE)
+    const { data, error } = await this.supabase.rpc('expired_items')
     check(error)
     return (data ?? []).map((r) => ({ id: r.id, chunkCount: r.chunk_count }))
   }
