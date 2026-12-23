@@ -47,6 +47,16 @@ export interface PinRow {
 
 export type ConnectionStatus = 'live' | 'polling' | 'offline'
 
+/** Parts of the vault a catch-up refreshes: items; threads and pins; vault meta (retention). */
+export interface SyncAreas {
+  items: boolean
+  threads: boolean
+  meta: boolean
+}
+
+export const ALL_AREAS: SyncAreas = { items: true, threads: true, meta: true }
+export const NO_AREAS: SyncAreas = { items: false, threads: false, meta: false }
+
 /**
  * Change signals. An upsert may carry the row itself (the broadcast fast
  * path); otherwise the store refetches it by id. Either way the content is
@@ -56,8 +66,12 @@ export type ChangeSignal =
   | { table: 'items'; op: 'upsert' | 'delete'; id: string; row?: ItemRow; updatedAt?: string }
   | { table: 'threads'; op: 'upsert' | 'delete'; id: string; row?: ThreadRow }
   | { table: 'pins'; op: 'upsert' | 'delete'; threadId: string; itemId: string }
-  /** Something may have changed (polling, reconnect, tab visible): catch up. `reason` is for timing logs. */
-  | { table: 'all'; reason?: string }
+  /**
+   * Something may have changed (polling, reconnect, tab visible): catch up.
+   * `areas` limits it to what moved (from the polled counters); default all.
+   * `reason` is for timing logs.
+   */
+  | { table: 'all'; reason?: string; areas?: SyncAreas }
 
 export interface Backend {
   readonly userId: string

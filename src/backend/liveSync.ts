@@ -17,7 +17,7 @@ import { Health, WakeDetector } from './health.ts'
 import { fromBytea } from '../core/bytes.ts'
 import type { DropSupabase } from './supabase.ts'
 import { toItem, type ItemsRow } from './supabaseBackend.ts'
-import type { ChangeSignal, ConnectionStatus, ItemRow, ThreadRow } from './types.ts'
+import { ALL_AREAS, type ChangeSignal, type ConnectionStatus, type ItemRow, type SyncAreas, type ThreadRow } from './types.ts'
 
 export const POLL_INTERVAL_MS = 2_000
 /** While Live, still check the counter this often, in case the socket is up but silent. */
@@ -32,6 +32,32 @@ type Row = Record<string, unknown>
 /** Whether the counter should be read now: every tick while polling, every LIVE_CHECK_MS while Live. */
 export function pollDue(shouldPoll: boolean, lastPollAt: number, now: number): boolean {
   return shouldPoll || now - lastPollAt >= LIVE_CHECK_MS
+}
+
+/** sync_state as polled. The per-area counters are missing before the sync_areas migration. */
+export interface Counters {
+  version: number
+  items?: number
+  threads?: number
+  meta?: number
+}
+
+function num(value: unknown): number | undefined {
+  return typeof value === 'number' ? value : undefined
+}
+
+export function readCounters(row: Record<string, unknown> | null): Counters {
+  if (!row) return { version: 0 }
+  return { version: num(row.version) ?? 0, items: num(row.items_version), threads: num(row.threads_version), meta: num(row.meta_version) }
+}
+
+/** Which areas moved between two polls; null when nothing did. Without per-area counters, everything. */
+export function changedAreas(prev: Counters, next: Counters): SyncAreas | null {
+  if (prev.version === next.version) return null
+  const known = [prev.items, prev.threads, prev.meta, next.items, next.threads, next.meta].every((v) => v !== undefined)
+  if (!known) return ALL_AREAS
+  const areas = { items: prev.items !== next.items, threads: prev.threads !== next.threads, meta: prev.meta !== next.meta }
+  return areas.items || areas.threads || areas.meta ? areas : ALL_AREAS
 }
 
 function str(value: unknown): string | null {
@@ -137,7 +163,7 @@ export class LiveSync {
     let stopped = false
     const health = new Health(Date.now())
     let pollFailing = !navigator.onLine
-    let lastVersion: number | null = null
+    let lastCounters: Counters | null = null
     let pollTimer: number | undefined
     let polling = false
     let lastPollAt = Date.now()
@@ -151,8 +177,8 @@ export class LiveSync {
       }
     }
 
-    const catchUp = (reason: string) => {
-      if (!stopped) onChange({ table: 'all', reason })
+    const catchUp = (reason: string, areas?: SyncAreas) => {
+      if (!stopped) onChange(areas ? { table: 'all', reason, areas } : { table: 'all', reason })
     }
 
     // --- realtime -------------------------------------------------------
@@ -266,10 +292,11 @@ export class LiveSync {
     })
 
     // --- polling ----------------------------------------------------------
-    const readVersion = async (): Promise<number> => {
-      const { data, error } = await this.supabase.from('sync_state').select('version').maybeSingle()
+    // select('*'), so it works whether or not the per-area counters exist yet.
+    const readVersion = async (): Promise<Counters> => {
+      const { data, error } = await this.supabase.from('sync_state').select('*').maybeSingle()
       if (error) throw error
-      return data?.version ?? 0
+      return readCounters(data)
     }
 
     const poll = async () => {
@@ -277,14 +304,14 @@ export class LiveSync {
       polling = true
       lastPollAt = Date.now()
       try {
-        const version = await readVersion()
-        const changed = lastVersion !== null && version !== lastVersion
-        lastVersion = version
+        const counters = await readVersion()
+        const areas = lastCounters ? changedAreas(lastCounters, counters) : null
+        lastCounters = counters
         if (pollFailing) {
           pollFailing = false
           catchUp('poll-recovered') // back online: we may have missed anything
-        } else if (changed) {
-          catchUp('poll')
+        } else if (areas) {
+          catchUp('poll', areas) // only what moved
         }
       } catch {
         pollFailing = true
@@ -309,7 +336,7 @@ export class LiveSync {
     // Know the starting version, so the first poll doesn't trigger a pointless catch-up.
     void readVersion().then(
       (v) => {
-        lastVersion ??= v
+        lastCounters ??= v
       },
       () => {
         pollFailing = true
