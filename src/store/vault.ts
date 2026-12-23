@@ -13,6 +13,7 @@ import { downloadFile, MAX_FILE_SIZE, prepareFile, uploadChunks, type Downloaded
 import { isRetryable } from '../backend/supabaseBackend.ts'
 import { createObjectUrl, revokeObjectUrl } from '../session/objectUrls.ts'
 import { formatBytes } from '../ui/format.ts'
+import { traceForget, traceMark, traceSignal } from '../debug/timing.ts'
 import { CLEANUP_INTERVAL_MS, runCleanup } from './cleanup.ts'
 
 export const MAX_TEXT_BYTES = 512 * 1024
@@ -125,6 +126,8 @@ export class Vault {
   private lastSeen: string | null = null
   private catchUpRunning: Promise<void> | null = null
   private catchUpAgain = false
+  /** Why the next catch-up runs (timing logs only). */
+  private catchUpReason = 'catch-up'
   private cleanupTimer: number | undefined
   private loadError: string | null = null
   private disposed = false
@@ -273,7 +276,8 @@ export class Vault {
    * deletes (ids are only listed when it disagrees), threads and pins.
    * Concurrent calls coalesce into one follow-up run.
    */
-  catchUp(): Promise<void> {
+  catchUp(reason = 'catch-up'): Promise<void> {
+    this.catchUpReason = reason
     if (this.catchUpRunning) {
       this.catchUpAgain = true
       return this.catchUpRunning
@@ -293,6 +297,8 @@ export class Vault {
   private async catchUpOnce(): Promise<void> {
     if (!this.loaded || this.lastSeen === null) return this.resync()
     const since = new Date(Date.parse(this.lastSeen) - 60_000).toISOString()
+    const startedAt = performance.now()
+    const reason = this.catchUpReason
     const [rows, count, threadRows, pinRows, meta] = await Promise.all([
       this.backend.listItems({ updatedSince: since }),
       this.backend.countItems(),
@@ -306,8 +312,13 @@ export class Vault {
       this.noteSeen(row.updatedAt)
       const known = this.items.get(row.id)
       if (known && !known.pending && known.updatedAt === row.updatedAt) continue
-      if (!known && !this.uploads.has(row.id)) arrivedFromElsewhere++
+      if (!known && !this.uploads.has(row.id)) {
+        arrivedFromElsewhere++
+        traceSignal(row.id, reason, row.createdAt, startedAt)
+        traceMark(row.id, 'fetched')
+      }
       this.items.set(row.id, await this.decryptItem(row))
+      traceMark(row.id, 'decrypted')
     }
     const confirmed = [...this.items.values()].filter((i) => !i.pending).length
     if (confirmed !== count) {
@@ -344,7 +355,7 @@ export class Vault {
     if (this.disposed) return
     switch (signal.table) {
       case 'all':
-        return this.catchUp()
+        return this.catchUp(signal.reason)
       case 'items': {
         if (signal.op === 'delete') {
           if (this.items.delete(signal.id)) {
@@ -355,12 +366,15 @@ export class Vault {
           return
         }
         const isNew = !this.items.has(signal.id) && !this.uploads.has(signal.id)
+        if (!isNew) traceForget(signal.id)
         const row = await this.backend.getItem(signal.id)
+        traceMark(signal.id, 'fetched')
         if (!row || this.disposed) return
         const known = this.items.get(row.id)
         if (known && !known.pending && known.updatedAt === row.updatedAt) return
         this.noteSeen(row.updatedAt)
         this.items.set(row.id, await this.decryptItem(row))
+        traceMark(row.id, 'decrypted')
         if (isNew) this.maybeNotify()
         this.emit()
         return

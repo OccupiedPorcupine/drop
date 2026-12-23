@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react'
+import { timingOn, traceMark } from '../debug/timing.ts'
 import { createObjectUrl, revokeObjectUrl } from '../session/objectUrls.ts'
 import type { FileItem, Item, Progress, Thread, Upload, Vault } from '../store/vault.ts'
 import { CopyButton } from './CopyButton.tsx'
@@ -32,6 +33,10 @@ export const ItemView = memo(function ItemView({
   actions: ItemActions
 }) {
   const pinNames = [...(pinnedTo ?? [])].map((id) => threads.get(id)?.name).filter((n): n is string => !!n)
+  useEffect(() => {
+    // Developer timing: the frame after mount is when it's on screen.
+    if (timingOn()) requestAnimationFrame(() => traceMark(item.id, 'rendered'))
+  }, [item.id])
   return (
     <article
       className={cx(
