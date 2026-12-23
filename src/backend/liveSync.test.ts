@@ -1,6 +1,6 @@
 import type { RealtimePostgresChangesPayload } from '@supabase/supabase-js'
 import { describe, expect, it } from 'vitest'
-import { toSignal } from './liveSync.ts'
+import { LIVE_CHECK_MS, pollDue, toSignal } from './liveSync.ts'
 
 type Row = Record<string, unknown>
 
@@ -39,5 +39,16 @@ describe('toSignal', () => {
 
   it('ignores other tables', () => {
     expect(toSignal('vault_meta', payload('UPDATE', { user_id: 'u' }))).toBeNull()
+  })
+})
+
+describe('pollDue', () => {
+  it('polls every tick when not live', () => {
+    expect(pollDue(true, 1_000, 1_000)).toBe(true)
+  })
+
+  it('still checks the counter now and then while live', () => {
+    expect(pollDue(false, 0, LIVE_CHECK_MS - 1)).toBe(false)
+    expect(pollDue(false, 0, LIVE_CHECK_MS)).toBe(true)
   })
 })

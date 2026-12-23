@@ -25,7 +25,7 @@ export function supabaseFor(mode: DeviceMode): DropSupabase {
 }
 
 export function createSupabase(sessionStorage: SessionStorage): DropSupabase {
-  return createClient<Database>(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+  const client = createClient<Database>(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
     auth: {
       storage: sessionStorage,
       persistSession: true,
@@ -34,6 +34,14 @@ export function createSupabase(sessionStorage: SessionStorage): DropSupabase {
       detectSessionInUrl: false,
     },
   })
+  // supabase-js hands Realtime the token on SIGNED_IN, which is still aal1:
+  // the authenticator code comes after. It doesn't pass on the aal2 token
+  // from MFA_CHALLENGE_VERIFIED, so Realtime would check every change against
+  // RLS (which requires aal2) with the old token and silently drop them all.
+  client.auth.onAuthStateChange((event, session) => {
+    if (event === 'MFA_CHALLENGE_VERIFIED' && session) void client.realtime.setAuth(session.access_token)
+  })
+  return client
 }
 
 /** supabase-js keys its storage entries "sb-<project ref>-…". */
