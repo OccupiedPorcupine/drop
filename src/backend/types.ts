@@ -47,8 +47,8 @@ export type ChangeSignal =
   | { table: 'items'; op: 'upsert' | 'delete'; id: string }
   | { table: 'threads'; op: 'upsert' | 'delete'; id: string }
   | { table: 'pins'; op: 'upsert' | 'delete'; threadId: string; itemId: string }
-  /** Something may have changed (polling, reconnect, tab visible): catch up. */
-  | { table: 'all' }
+  /** Something may have changed (polling, reconnect, tab visible): catch up. `reason` is for timing logs. */
+  | { table: 'all'; reason?: string }
 
 export interface Backend {
   readonly userId: string

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { Health } from './health.ts'
+import { Health, WAKE_GAP_MS, WakeDetector } from './health.ts'
 
 describe('Health', () => {
   it('goes live when the socket subscribes in time', () => {
@@ -82,5 +82,63 @@ describe('Health', () => {
     expect(h.mode).toBe('polling')
     h.tick(61_000)
     expect(h.mode).toBe('live')
+  })
+})
+
+describe('Health.reconnecting', () => {
+  it('goes back to connecting (and polls) without counting a drop', () => {
+    const h = new Health(0)
+    h.subscribed(0)
+    h.reconnecting(1_000)
+    expect(h.mode).toBe('connecting')
+    expect(h.shouldPoll).toBe(true)
+    h.subscribed(2_000)
+    expect(h.mode).toBe('live')
+    // Three replacements in a row are not flapping.
+    h.reconnecting(3_000)
+    h.subscribed(3_100)
+    h.reconnecting(4_000)
+    h.subscribed(4_100)
+    expect(h.mode).toBe('live')
+  })
+
+  it('leaves polling alone', () => {
+    const h = new Health(0)
+    h.tick(5_000)
+    h.reconnecting(6_000)
+    expect(h.mode).toBe('polling')
+  })
+})
+
+describe('WakeDetector', () => {
+  it('stays quiet while the ticker runs normally', () => {
+    const w = new WakeDetector(0)
+    for (let t = 1_000; t <= 60_000; t += 1_000) expect(w.tick(t, true)).toBe(false)
+  })
+
+  it('tolerates a slow tick that is still short of a sleep', () => {
+    const w = new WakeDetector(0)
+    expect(w.tick(WAKE_GAP_MS - 1, true)).toBe(false)
+  })
+
+  it('reports a wake when a visible tick follows a long gap, once', () => {
+    const w = new WakeDetector(0)
+    w.tick(1_000, true)
+    expect(w.tick(1_000 + 5 * 60_000, true)).toBe(true)
+    expect(w.tick(2_000 + 5 * 60_000, true)).toBe(false)
+  })
+
+  it('ignores gaps while hidden (throttled timers, not sleep)', () => {
+    const w = new WakeDetector(0)
+    expect(w.tick(60_000, false)).toBe(false)
+    expect(w.tick(120_000, false)).toBe(false)
+    // Back to visible on a normal tick: nothing to do.
+    expect(w.tick(121_000, true)).toBe(false)
+  })
+
+  it('reports a wake on the first visible tick after sleeping, even if hidden ticks came before', () => {
+    const w = new WakeDetector(0)
+    w.tick(60_000, false)
+    expect(w.tick(60_000 + 30 * 60_000, true)).toBe(true)
   })
 })

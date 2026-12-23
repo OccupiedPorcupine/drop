@@ -105,8 +105,24 @@ VITE_SUPABASE_KEY=sb_publishable_…
 ## How live updates work
 
 - **Live:** Supabase Realtime `postgres_changes` on items, threads and pins. Events are treated as signals: the app refetches the row by id rather than trusting the payload.
-- **Fallback:** if the websocket hasn't joined within 5 s, or drops 3 times in 2 minutes, the app polls. Every 2 s it reads one tiny row (`sync_state.version`, bumped by a trigger on every change). Only when that moves does it fetch rows changed since the last one it saw, plus a row count to notice deletes. It goes back to Live once the websocket has held for 30 s.
-- **Catch-up** runs after every (re)connect, when the tab becomes visible, and when the network returns.
+- **Fallback:** if the websocket hasn't joined within 5 s, or drops 3 times in 2 minutes, the app polls. Every 2 s it reads one tiny row (`sync_state.version`, bumped by a trigger on every change). Only when that moves does it fetch rows changed since the last one it saw, plus a row count to notice deletes. It goes back to Live once the websocket has held for 30 s. While Live it still reads the counter every 15 s, so a socket that's connected but silent can't leave the view stale for long.
+- **Background tabs:** the Realtime heartbeat runs in a small Web Worker (`public/realtime-worker.js`, served from our own origin, allowed by `worker-src 'self'`). Hidden tabs throttle ordinary timers enough for the server to drop the socket, but worker timers keep going.
+- **Replacing a dead socket:** the app closes the socket and joins a fresh channel straight away, catching up and polling until it's back, when:
+  - a heartbeat fails or times out;
+  - the page comes back from the back/forward cache (`pageshow` with `persisted`) or is unfrozen (`resume`);
+  - the machine wakes from sleep: the 1 s ticker sees a gap of 10 s or more while the tab is visible.
+- **Catch-up** runs after every (re)connect, when the tab becomes visible or the window gets focus (at most once a second), and when the network returns.
+
+### Measuring it
+
+Set `localStorage['drop:debug-timing'] = '1'` in a browser's console and reload. From then on, that browser logs one line per incoming item, with ids and milliseconds only:
+
+- **created→signal:** from the row's `created_at` (server clock) to the signal arriving. It includes any clock skew between the device and the server.
+- **signal→fetched:** time to fetch the row.
+- **fetched→decrypted:** time to decrypt it.
+- **decrypted→rendered:** time until it's on screen.
+
+The records are also kept in `window.__dropTiming`. To stop, remove the key.
 
 ## Reachability probe
 
