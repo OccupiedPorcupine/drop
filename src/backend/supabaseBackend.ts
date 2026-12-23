@@ -14,12 +14,12 @@ const PAGE = 1000
 const ID_BATCH = 100
 const ITEM_COLUMNS = 'id, created_at, updated_at, kind, envelope, chunk_count, size_bytes, expires_at'
 
-type ItemsRow = Pick<
+export type ItemsRow = Pick<
   Database['public']['Tables']['items']['Row'],
   'id' | 'created_at' | 'updated_at' | 'kind' | 'envelope' | 'chunk_count' | 'size_bytes' | 'expires_at'
 >
 
-function toItem(row: ItemsRow): ItemRow {
+export function toItem(row: ItemsRow): ItemRow {
   if (row.kind !== 'text' && row.kind !== 'file') throw new BackendError(`Unknown item kind: ${row.kind}`)
   return {
     id: row.id,

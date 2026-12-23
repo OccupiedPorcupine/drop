@@ -1,6 +1,6 @@
 import type { RealtimePostgresChangesPayload } from '@supabase/supabase-js'
 import { describe, expect, it } from 'vitest'
-import { LIVE_CHECK_MS, pollDue, toSignal } from './liveSync.ts'
+import { fromBroadcast, LIVE_CHECK_MS, pollDue, toSignal } from './liveSync.ts'
 
 type Row = Record<string, unknown>
 
@@ -19,7 +19,12 @@ function payload(eventType: 'INSERT' | 'UPDATE' | 'DELETE', row: Row): RealtimeP
 describe('toSignal', () => {
   it('reads only ids from item and thread events', () => {
     expect(toSignal('items', payload('INSERT', { id: 'a', envelope: '\\x01' }))).toEqual({ table: 'items', op: 'upsert', id: 'a' })
-    expect(toSignal('items', payload('UPDATE', { id: 'a' }))).toEqual({ table: 'items', op: 'upsert', id: 'a' })
+    expect(toSignal('items', payload('UPDATE', { id: 'a', updated_at: '2026-12-23T01:00:00+00:00' }))).toEqual({
+      table: 'items',
+      op: 'upsert',
+      id: 'a',
+      updatedAt: '2026-12-23T01:00:00+00:00',
+    })
     expect(toSignal('threads', payload('DELETE', { id: 't' }))).toEqual({ table: 'threads', op: 'delete', id: 't' })
   })
 
@@ -50,5 +55,78 @@ describe('pollDue', () => {
   it('still checks the counter now and then while live', () => {
     expect(pollDue(false, 0, LIVE_CHECK_MS - 1)).toBe(false)
     expect(pollDue(false, 0, LIVE_CHECK_MS)).toBe(true)
+  })
+})
+
+describe('fromBroadcast', () => {
+  const itemRow = {
+    id: 'i1',
+    created_at: '2026-12-23T01:00:00.1+00:00',
+    updated_at: '2026-12-23T01:00:00.2+00:00',
+    kind: 'text',
+    envelope: '\\x01ff',
+    chunk_count: 0,
+    size_bytes: 0,
+    expires_at: null,
+  }
+
+  it('carries an item row, envelope still ciphertext', () => {
+    const signal = fromBroadcast({ t: 'items', op: 'upsert', id: 'i1', row: itemRow })
+    expect(signal).toMatchObject({ table: 'items', op: 'upsert', id: 'i1', row: { id: 'i1', kind: 'text', chunkCount: 0 } })
+    expect(signal?.table === 'items' && [...(signal.row?.envelope ?? [])]).toEqual([1, 255])
+  })
+
+  it('carries a thread row', () => {
+    const signal = fromBroadcast({
+      t: 'threads',
+      op: 'upsert',
+      id: 't1',
+      row: { id: 't1', created_at: '2026-12-23T01:00:00+00:00', name_envelope: '\\x02' },
+    })
+    expect(signal).toMatchObject({ table: 'threads', id: 't1', row: { id: 't1' } })
+  })
+
+  it('falls back to id only (refetch) when the row is missing or malformed', () => {
+    expect(fromBroadcast({ t: 'items', op: 'upsert', id: 'i1' })).toEqual({ table: 'items', op: 'upsert', id: 'i1' })
+    expect(fromBroadcast({ t: 'items', op: 'upsert', id: 'i1', row: { ...itemRow, envelope: 'nothex' } })).toEqual({
+      table: 'items',
+      op: 'upsert',
+      id: 'i1',
+    })
+    expect(fromBroadcast({ t: 'items', op: 'upsert', id: 'i1', row: { ...itemRow, kind: 'virus' } })).toEqual({
+      table: 'items',
+      op: 'upsert',
+      id: 'i1',
+    })
+    // A row for a different id than the signal's is not used.
+    expect(fromBroadcast({ t: 'items', op: 'upsert', id: 'other', row: itemRow })).toEqual({
+      table: 'items',
+      op: 'upsert',
+      id: 'other',
+    })
+    expect(fromBroadcast({ t: 'threads', op: 'upsert', id: 't1', row: { id: 't1' } })).toEqual({
+      table: 'threads',
+      op: 'upsert',
+      id: 't1',
+    })
+  })
+
+  it('sends deletes and pins by id', () => {
+    expect(fromBroadcast({ t: 'items', op: 'delete', id: 'i1' })).toEqual({ table: 'items', op: 'delete', id: 'i1' })
+    expect(fromBroadcast({ t: 'thread_items', op: 'delete', thread_id: 't', item_id: 'i' })).toEqual({
+      table: 'pins',
+      op: 'delete',
+      threadId: 't',
+      itemId: 'i',
+    })
+  })
+
+  it('catches up on anything it cannot place, and ignores junk', () => {
+    expect(fromBroadcast({ t: 'items', op: 'upsert' })).toEqual({ table: 'all' })
+    expect(fromBroadcast({ t: 'thread_items', op: 'upsert', thread_id: 't' })).toEqual({ table: 'all' })
+    expect(fromBroadcast({ t: 'vault_meta', op: 'upsert' })).toBeNull()
+    expect(fromBroadcast({ t: 'items', op: 'explode', id: 'i1' })).toBeNull()
+    expect(fromBroadcast('nope')).toBeNull()
+    expect(fromBroadcast(null)).toBeNull()
   })
 })

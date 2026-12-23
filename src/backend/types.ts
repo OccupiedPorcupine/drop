@@ -42,10 +42,14 @@ export interface PinRow {
 
 export type ConnectionStatus = 'live' | 'polling' | 'offline'
 
-/** Change signals. Never trusted for content: the store refetches by id. */
+/**
+ * Change signals. An upsert may carry the row itself (the broadcast fast
+ * path); otherwise the store refetches it by id. Either way the content is
+ * only trusted once it decrypts: the AAD binds every envelope to its id.
+ */
 export type ChangeSignal =
-  | { table: 'items'; op: 'upsert' | 'delete'; id: string }
-  | { table: 'threads'; op: 'upsert' | 'delete'; id: string }
+  | { table: 'items'; op: 'upsert' | 'delete'; id: string; row?: ItemRow; updatedAt?: string }
+  | { table: 'threads'; op: 'upsert' | 'delete'; id: string; row?: ThreadRow }
   | { table: 'pins'; op: 'upsert' | 'delete'; threadId: string; itemId: string }
   /** Something may have changed (polling, reconnect, tab visible): catch up. `reason` is for timing logs. */
   | { table: 'all'; reason?: string }

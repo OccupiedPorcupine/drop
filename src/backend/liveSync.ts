@@ -3,13 +3,21 @@
 // every 15 s while Live, as a backstop). The socket is replaced whenever
 // it may be silently dead: after sleep, a bfcache restore, a frozen tab
 // or a failed heartbeat.
-// Events are signals only; the store refetches rows by id.
+//
+// Two streams arrive for each change:
+// - a broadcast from a database trigger on the private topic 'user:<uid>'
+//   with the changed row itself (envelope still ciphertext), so the
+//   receiver skips the refetch;
+// - postgres_changes, id-only signals the store refetches by id.
+// Whichever arrives first wins; the store skips the other by id + updated_at.
 
 import { REALTIME_SUBSCRIBE_STATES, type RealtimeChannel, type RealtimePostgresChangesPayload } from '@supabase/supabase-js'
 import { traceSignal } from '../debug/timing.ts'
 import { Health, WakeDetector } from './health.ts'
+import { fromBytea } from '../core/bytes.ts'
 import type { DropSupabase } from './supabase.ts'
-import type { ChangeSignal, ConnectionStatus } from './types.ts'
+import { toItem, type ItemsRow } from './supabaseBackend.ts'
+import type { ChangeSignal, ConnectionStatus, ItemRow, ThreadRow } from './types.ts'
 
 export const POLL_INTERVAL_MS = 2_000
 /** While Live, still check the counter this often, in case the socket is up but silent. */
@@ -30,17 +38,82 @@ function str(value: unknown): string | null {
   return typeof value === 'string' ? value : null
 }
 
-/** Maps a postgres_changes payload to a signal. Only ids are read from it. */
+/** Maps a postgres_changes payload to a signal. Only ids (and updated_at, to skip what we have) are read. */
 export function toSignal(table: string, payload: RealtimePostgresChangesPayload<Row>): ChangeSignal | null {
   const op = payload.eventType === 'DELETE' ? 'delete' : 'upsert'
   const row: Row = op === 'delete' ? payload.old : payload.new
-  if (table === 'items' || table === 'threads') {
+  if (table === 'items') {
+    const id = str(row.id)
+    const updatedAt = op === 'upsert' ? str(row.updated_at) : null
+    if (!id) return { table: 'all' }
+    return updatedAt ? { table, op, id, updatedAt } : { table, op, id }
+  }
+  if (table === 'threads') {
     const id = str(row.id)
     return id ? { table, op, id } : { table: 'all' }
   }
   if (table === 'thread_items') {
     const threadId = str(row.thread_id)
     const itemId = str(row.item_id)
+    return threadId && itemId ? { table: 'pins', op, threadId, itemId } : { table: 'all' }
+  }
+  return null
+}
+
+function parseItemRow(value: unknown, id: string): ItemRow | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  try {
+    const row = toItem(value as ItemsRow)
+    const ok =
+      row.id === id &&
+      typeof row.createdAt === 'string' &&
+      typeof row.updatedAt === 'string' &&
+      Number.isInteger(row.chunkCount) &&
+      Number.isFinite(row.sizeBytes) &&
+      (row.expiresAt === null || typeof row.expiresAt === 'string')
+    return ok ? row : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function parseThreadRow(value: unknown, id: string): ThreadRow | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const raw = value as Row
+  const createdAt = str(raw.created_at)
+  const nameEnvelope = str(raw.name_envelope)
+  if (raw.id !== id || !createdAt || !nameEnvelope) return undefined
+  try {
+    return { id, createdAt, nameEnvelope: fromBytea(nameEnvelope) }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Maps a broadcast from the database trigger (see the broadcast_rows
+ * migration) to a signal. A missing or malformed row degrades to an
+ * id-only signal, which the store refetches.
+ */
+export function fromBroadcast(payload: unknown): ChangeSignal | null {
+  if (typeof payload !== 'object' || payload === null) return null
+  const p = payload as Row
+  const op = p.op === 'delete' ? 'delete' : p.op === 'upsert' ? 'upsert' : null
+  if (!op) return null
+  if (p.t === 'items' || p.t === 'threads') {
+    const id = str(p.id)
+    if (!id) return { table: 'all' }
+    if (op === 'delete') return { table: p.t, op, id }
+    if (p.t === 'items') {
+      const row = parseItemRow(p.row, id)
+      return row ? { table: 'items', op, id, row } : { table: 'items', op, id }
+    }
+    const row = parseThreadRow(p.row, id)
+    return row ? { table: 'threads', op, id, row } : { table: 'threads', op, id }
+  }
+  if (p.t === 'thread_items') {
+    const threadId = str(p.thread_id)
+    const itemId = str(p.item_id)
     return threadId && itemId ? { table: 'pins', op, threadId, itemId } : { table: 'all' }
   }
   return null
@@ -83,7 +156,20 @@ export class LiveSync {
     }
 
     // --- realtime -------------------------------------------------------
-    const openChannel = (): RealtimeChannel => {
+    // Two channels on one socket:
+    // - `changes` (public, random topic): postgres_changes. It decides Live
+    //   vs Polling, exactly as before the fast path existed.
+    // - `fast` (private, 'user:<uid>'): the broadcast rows. A bonus only:
+    //   if it can't join (e.g. the migration isn't applied yet), nothing
+    //   else is affected and it's retried at the next rejoin. It joins only
+    //   once `changes` has: Phoenix handles joins on a socket one at a time,
+    //   and a refused private join takes seconds to come back.
+    const fastTopic = `user:${this.userId}`
+    let changes: RealtimeChannel | null = null
+    let fast: RealtimeChannel | null = null
+    let fastRefused = false
+
+    const openChanges = () => {
       const ch = this.supabase.channel(`drop-${this.userId}-${crypto.randomUUID()}`, {
         config: { postgres_changes_options: { wait: true } },
       })
@@ -96,25 +182,54 @@ export class LiveSync {
           if (signal && !stopped) onChange(signal)
         })
       }
+      changes = ch
       ch.subscribe((state) => {
         // Ignore a channel we've already replaced.
-        if (stopped || ch !== channel) return
+        if (stopped || ch !== changes) return
         const now = Date.now()
         if (state === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
           health.subscribed(now)
           catchUp('subscribed') // anything that happened while we weren't listening
+          if (!fast && !fastRefused) void openFast()
         } else {
           health.dropped(now)
         }
         report()
       })
-      return ch
     }
-    let channel: RealtimeChannel | null = null
-    channel = openChannel()
+
+    const openFast = async () => {
+      // realtime-js hands back an existing channel for a repeated topic, so
+      // make sure an old one (React StrictMode, a rejoin) is fully gone.
+      const stale = this.supabase.getChannels().find((c) => c.topic === `realtime:${fastTopic}`)
+      if (stale) await this.supabase.removeChannel(stale)
+      if (stopped) return
+      // Private: Realtime checks the realtime.messages policy (own topic, aal2) on join.
+      const ch = this.supabase.channel(fastTopic, { config: { private: true } })
+      ch.on('broadcast', { event: 'change' }, ({ payload }) => {
+        const signal = fromBroadcast(payload)
+        if (!signal || stopped) return
+        if (signal.table === 'items' && signal.row && signal.op === 'upsert') {
+          traceSignal(signal.id, 'broadcast', signal.row.createdAt)
+        }
+        onChange(signal)
+      })
+      fast = ch
+      ch.subscribe((state, err) => {
+        if (stopped || ch !== fast) return
+        // Not allowed to join: stop retrying until the next rejoin.
+        if (state === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR && /unauthori[sz]ed/i.test(err?.message ?? '')) {
+          fast = null
+          fastRefused = true
+          void this.supabase.removeChannel(ch)
+        }
+      })
+    }
+
+    openChanges()
 
     /**
-     * Replaces the socket and channel when the old one may be silently dead
+     * Replaces the socket and channels when the old ones may be silently dead
      * (after sleep, a bfcache restore, a frozen tab or a failed heartbeat).
      * Catches up straight away and polls until the new channel joins.
      */
@@ -125,20 +240,23 @@ export class LiveSync {
       health.reconnecting(Date.now())
       report()
       catchUp(reason)
-      const old = channel
-      channel = null
+      const old = [changes, fast]
+      changes = null
+      fast = null
       try {
         // Close the socket first (bounded at ~1.5 s even if half-open), so
-        // leaving the old channel doesn't wait on a dead connection, and the
+        // leaving the old channels doesn't wait on a dead connection, and the
         // old socket's teardown can't stop the new one's heartbeat worker.
         await this.supabase.realtime.disconnect()
-        if (old) await this.supabase.removeChannel(old)
+        for (const ch of old) if (ch) await this.supabase.removeChannel(ch)
       } catch {
-        // Whatever state it was in, a fresh channel below starts over.
+        // Whatever state they were in, fresh channels below start over.
       } finally {
         rejoining = false
       }
-      if (!stopped) channel = openChannel()
+      if (stopped) return
+      fastRefused = false
+      openChanges()
     }
 
     // Heartbeats run in a worker (see supabase.ts), so they keep going in
@@ -255,7 +373,7 @@ export class LiveSync {
       window.removeEventListener('online', onOnline)
       window.removeEventListener('offline', onOffline)
       this.supabase.realtime.onHeartbeat(() => {})
-      if (channel) void this.supabase.removeChannel(channel)
+      for (const ch of [changes, fast]) if (ch) void this.supabase.removeChannel(ch)
     }
   }
 }

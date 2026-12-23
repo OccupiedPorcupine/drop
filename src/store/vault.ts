@@ -116,6 +116,8 @@ export class Vault {
   private uploadControllers = new Map<string, AbortController>()
   private downloads = new Map<string, Progress>()
   private imageUrls = new Map<string, Promise<string>>()
+  /** Ids deleted this session: a late upsert event must not bring one back. */
+  private deletedIds = new Set<string>()
   private toasts: Toast[] = []
   private nextToastId = 1
   private uploadQueue: Promise<void> = Promise.resolve()
@@ -213,6 +215,7 @@ export class Vault {
       if (this.disposed) return
       for (const id of result.expired) {
         this.items.delete(id)
+        this.deletedIds.add(id)
         this.pins.delete(id)
         this.forgetImage(id)
       }
@@ -234,6 +237,7 @@ export class Vault {
     this.threads.clear()
     this.pins.clear()
     this.imageUrls.clear()
+    this.deletedIds.clear()
     this.loaded = false
   }
 
@@ -327,6 +331,7 @@ export class Vault {
       for (const [id, item] of this.items) {
         if (!item.pending && !ids.has(id)) {
           this.items.delete(id)
+          this.deletedIds.add(id)
           this.forgetImage(id)
         }
       }
@@ -358,6 +363,7 @@ export class Vault {
         return this.catchUp(signal.reason)
       case 'items': {
         if (signal.op === 'delete') {
+          this.deletedIds.add(signal.id)
           if (this.items.delete(signal.id)) {
             this.pins.delete(signal.id)
             this.forgetImage(signal.id)
@@ -365,13 +371,15 @@ export class Vault {
           }
           return
         }
+        if (this.deletedIds.has(signal.id)) return traceForget(signal.id)
         const isNew = !this.items.has(signal.id) && !this.uploads.has(signal.id)
         if (!isNew) traceForget(signal.id)
-        const row = await this.backend.getItem(signal.id)
+        // The other stream (broadcast or postgres_changes) may have brought this version already.
+        if (this.hasVersion(signal.id, signal.row?.updatedAt ?? signal.updatedAt)) return
+        const row = signal.row ?? (await this.backend.getItem(signal.id))
         traceMark(signal.id, 'fetched')
-        if (!row || this.disposed) return
-        const known = this.items.get(row.id)
-        if (known && !known.pending && known.updatedAt === row.updatedAt) return
+        if (!row || this.disposed || this.deletedIds.has(row.id)) return
+        if (this.hasVersion(row.id, row.updatedAt)) return
         this.noteSeen(row.updatedAt)
         this.items.set(row.id, await this.decryptItem(row))
         traceMark(row.id, 'decrypted')
@@ -384,8 +392,7 @@ export class Vault {
           this.threads.delete(signal.id)
           for (const set of this.pins.values()) set.delete(signal.id)
         } else {
-          const rows = await this.backend.listThreads()
-          const row = rows.find((t) => t.id === signal.id)
+          const row = signal.row ?? (await this.backend.listThreads()).find((t) => t.id === signal.id)
           if (row) this.threads.set(row.id, await this.decryptThread(row))
         }
         this.emit()
@@ -398,6 +405,13 @@ export class Vault {
         return
       }
     }
+  }
+
+  /** Whether we already hold this version (or a newer one) of a confirmed item. */
+  private hasVersion(id: string, updatedAt: string | undefined): boolean {
+    const known = this.items.get(id)
+    // Timestamps come from Postgres in one ISO format, so strings compare in order.
+    return !!known && !known.pending && !!updatedAt && !!known.updatedAt && updatedAt <= known.updatedAt
   }
 
   // --- decryption ---------------------------------------------------
@@ -628,6 +642,7 @@ export class Vault {
       if (item.chunkCount > 0) await this.backend.removeChunks(id, item.chunkCount)
       await this.backend.deleteItem(id)
       this.items.delete(id)
+      this.deletedIds.add(id)
       this.pins.delete(id)
       this.forgetImage(id)
       this.emit()
