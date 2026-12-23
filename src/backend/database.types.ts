@@ -12,6 +12,7 @@ export type Database = {
           id: string;
           kind: string;
           size_bytes: number;
+          status: string;
           updated_at: string;
           user_id: string;
         };
@@ -24,6 +25,7 @@ export type Database = {
           id?: string;
           kind: string;
           size_bytes?: number;
+          status?: string;
           updated_at?: string;
           user_id?: string;
         };
@@ -35,6 +37,7 @@ export type Database = {
           id?: string;
           kind?: string;
           size_bytes?: number;
+          status?: string;
           updated_at?: string;
           user_id?: string;
         };
@@ -159,6 +162,13 @@ export type Database = {
         }[];
       };
       set_retention: { Args: { new_days: number }; Returns: number };
+      stale_uploads: {
+        Args: Record<PropertyKey, never>;
+        Returns: {
+          chunk_count: number;
+          id: string;
+        }[];
+      };
     };
     Enums: {
       [_ in never]: never;

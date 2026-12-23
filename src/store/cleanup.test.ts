@@ -6,6 +6,7 @@ const NOW = Date.parse('2026-12-22T12:00:00Z')
 function fakeBackend(options: {
   rows: string[]
   expired?: { id: string; chunkCount: number }[]
+  stale?: { id: string; chunkCount: number }[]
   chunks: Record<string, { name: string; createdAt: string | null }[]>
   failRemoveFor?: string
 }) {
@@ -17,6 +18,7 @@ function fakeBackend(options: {
     rows,
     chunks,
     listExpiredItems: () => Promise.resolve(options.expired ?? []),
+    listStaleUploads: () => Promise.resolve(options.stale ?? []),
     removeChunks: (id: string, count: number) => {
       calls.push(`removeChunks ${id} ${count}`)
       if (id === options.failRemoveFor) return Promise.reject(new Error('storage down'))
@@ -79,5 +81,17 @@ describe('runCleanup', () => {
     expect(backend.calls).toEqual(['removeChunks abandoned 3'])
     expect(backend.chunks.has('uploading')).toBe(true)
     expect(backend.chunks.has('kept')).toBe(true)
+  })
+
+  it('removes an abandoned upload: its chunks, then its row', async () => {
+    const backend = fakeBackend({
+      rows: ['half', 'done'],
+      stale: [{ id: 'half', chunkCount: 3 }],
+      chunks: { half: [{ name: '0', createdAt: at(0) }], done: [{ name: '0', createdAt: at(0) }] },
+    })
+    const result = await runCleanup(backend, NOW)
+    expect(result.stale).toEqual(['half'])
+    expect(backend.calls).toEqual(['removeChunks half 3', 'deleteItem half'])
+    expect([...backend.rows]).toEqual(['done'])
   })
 })

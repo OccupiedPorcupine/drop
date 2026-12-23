@@ -6,6 +6,8 @@ import type { Bytes } from '../core/bytes.ts'
 import type { RetentionDays, VaultMeta } from './vaultMeta.ts'
 
 export type ItemKind = 'text' | 'file'
+/** A file's row is written before its chunks ('uploading'), then marked 'ready'. Text is always ready. */
+export type ItemStatus = 'uploading' | 'ready'
 
 export interface ItemRow {
   id: string
@@ -19,6 +21,7 @@ export interface ItemRow {
   sizeBytes: number
   /** null = never expires. */
   expiresAt: string | null
+  status: ItemStatus
 }
 
 export interface NewItem {
@@ -27,6 +30,8 @@ export interface NewItem {
   envelope: Bytes
   chunkCount: number
   sizeBytes: number
+  /** Default 'ready'. */
+  status?: ItemStatus
 }
 
 export interface ThreadRow {
@@ -69,9 +74,13 @@ export interface Backend {
   getItem(id: string): Promise<ItemRow | null>
   getItems(ids: readonly string[]): Promise<ItemRow[]>
   insertItem(item: NewItem): Promise<ItemRow>
+  /** Marks an upload ready, or (with 'uploading') touches it so it isn't taken for abandoned. Returns the row. */
+  setItemStatus(id: string, status: ItemStatus): Promise<ItemRow>
   deleteItem(id: string): Promise<void>
   /** File items whose expires_at has passed (by the server's clock). */
   listExpiredItems(): Promise<{ id: string; chunkCount: number }[]>
+  /** Uploads abandoned mid-way: 'uploading' and untouched for 30 minutes (server clock). */
+  listStaleUploads(): Promise<{ id: string; chunkCount: number }[]>
 
   uploadChunk(itemId: string, index: number, ciphertext: Bytes, signal: AbortSignal): Promise<void>
   downloadChunk(itemId: string, index: number, signal: AbortSignal): Promise<Bytes>

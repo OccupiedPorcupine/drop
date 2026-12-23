@@ -4,7 +4,7 @@ import { createObjectUrl, revokeObjectUrl } from '../session/objectUrls.ts'
 import type { FileItem, Item, Progress, Thread, Upload, Vault } from '../store/vault.ts'
 import { CopyButton } from './CopyButton.tsx'
 import { compressionSaving, formatBytes, formatExpiry, formatTimestamp, isInlineImage } from './format.ts'
-import { Button, cx } from './kit.tsx'
+import { Button, cx, Spinner } from './kit.tsx'
 import { Markdown } from './Markdown.tsx'
 
 /** Images up to this stored size decrypt automatically when scrolled into view. */
@@ -59,7 +59,7 @@ export const ItemView = memo(function ItemView({
 
       {item.kind === 'text' && <Markdown text={item.text} />}
       {item.kind === 'file' &&
-        (isInlineImage(deliveredType(item)) ? (
+        (!item.receiving && isInlineImage(deliveredType(item)) ? (
           <ImageBody item={item} vault={vault} onOpen={actions.onOpenImage} />
         ) : null)}
       {item.kind === 'file' && <FileBody item={item} vault={vault} download={download} />}
@@ -140,9 +140,15 @@ function FileBody({ item, vault, download }: { item: FileItem; vault: Vault; dow
             )}
           </div>
         </div>
-        <Button variant="primary" className="shrink-0 px-3 py-1.5 text-xs" disabled={!!download} onClick={() => void save()}>
-          {download ? `${Math.floor((download.done / Math.max(1, download.total)) * 100)}%` : 'Download'}
-        </Button>
+        {item.receiving ? (
+          <span className="shrink-0 text-xs text-zinc-500">
+            {item.stalled ? 'Upload didn’t finish' : <Spinner label="Receiving…" />}
+          </span>
+        ) : (
+          <Button variant="primary" className="shrink-0 px-3 py-1.5 text-xs" disabled={!!download} onClick={() => void save()}>
+            {download ? `${Math.floor((download.done / Math.max(1, download.total)) * 100)}%` : 'Download'}
+          </Button>
+        )}
       </div>
       {download && <ProgressBar done={download.done} total={download.total} />}
       {error && <p className="mt-2 text-xs text-red-600 dark:text-red-400">{error}</p>}

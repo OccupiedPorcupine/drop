@@ -68,6 +68,7 @@ describe('fromBroadcast', () => {
     chunk_count: 0,
     size_bytes: 0,
     expires_at: null,
+    status: 'ready',
   }
 
   it('carries an item row, envelope still ciphertext', () => {
@@ -94,6 +95,11 @@ describe('fromBroadcast', () => {
       id: 'i1',
     })
     expect(fromBroadcast({ t: 'items', op: 'upsert', id: 'i1', row: { ...itemRow, kind: 'virus' } })).toEqual({
+      table: 'items',
+      op: 'upsert',
+      id: 'i1',
+    })
+    expect(fromBroadcast({ t: 'items', op: 'upsert', id: 'i1', row: { ...itemRow, status: 'maybe' } })).toEqual({
       table: 'items',
       op: 'upsert',
       id: 'i1',
