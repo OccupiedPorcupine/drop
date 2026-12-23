@@ -37,6 +37,15 @@ export class Health {
     }
   }
 
+  /** We're replacing the socket on purpose (wake, heartbeat failure): not a drop. */
+  reconnecting(now: number): void {
+    this.subscribedSince = null
+    if (this.mode === 'live') {
+      this.mode = 'connecting'
+      this.connectingSince = now
+    }
+  }
+
   tick(now: number): void {
     if (this.mode === 'connecting' && now - this.connectingSince >= CONNECT_TIMEOUT_MS) this.mode = 'polling'
     if (
@@ -57,5 +66,28 @@ export class Health {
   private flapping(now: number): boolean {
     this.drops = this.drops.filter((t) => now - t < DROP_WINDOW_MS)
     return this.drops.length >= MAX_DROPS
+  }
+}
+
+/** A gap this much longer than the 1 s ticker means the machine slept (or the tab was frozen). */
+export const WAKE_GAP_MS = 10_000
+
+/**
+ * Notices waking from sleep: the 1 s ticker suddenly sees a long gap.
+ * Only while visible: hidden tabs are throttled to one tick a minute or
+ * less, which isn't sleep (the worker heartbeat keeps their socket honest).
+ */
+export class WakeDetector {
+  private last: number
+
+  constructor(now: number) {
+    this.last = now
+  }
+
+  /** Call on every tick; true when the socket should be assumed stale. */
+  tick(now: number, visible: boolean): boolean {
+    const gap = now - this.last
+    this.last = now
+    return visible && gap >= WAKE_GAP_MS
   }
 }

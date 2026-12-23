@@ -11,6 +11,8 @@ const supabaseHost = new URL(SUPABASE_URL).host
 const csp = [
   "default-src 'self'",
   "script-src 'self'",
+  // The Realtime heartbeat worker, served from our own origin (public/realtime-worker.js).
+  "worker-src 'self'",
   `connect-src 'self' https://${supabaseHost} wss://${supabaseHost} https://api.github.com`,
   "img-src 'self' blob: data:",
   "object-src 'none'",

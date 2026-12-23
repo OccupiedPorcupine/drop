@@ -33,6 +33,14 @@ export function createSupabase(sessionStorage: SessionStorage): DropSupabase {
       // No magic links or OAuth redirects: never read tokens from the URL.
       detectSessionInUrl: false,
     },
+    realtime: {
+      // Send heartbeats from a worker: hidden tabs throttle main-thread
+      // timers enough for the server to drop the socket. The worker is our
+      // own file, so the CSP needs no blob: (worker-src falls back to
+      // script-src 'self').
+      worker: true,
+      workerUrl: `${import.meta.env.BASE_URL}realtime-worker.js`,
+    },
   })
   // supabase-js hands Realtime the token on SIGNED_IN, which is still aal1:
   // the authenticator code comes after. It doesn't pass on the aal2 token

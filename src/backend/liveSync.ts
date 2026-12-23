@@ -1,10 +1,13 @@
 // Live updates: Supabase Realtime postgres_changes when the websocket
 // works, polling the sync_state counter every 2 s when it doesn't (and
-// every 15 s while Live, as a backstop).
+// every 15 s while Live, as a backstop). The socket is replaced whenever
+// it may be silently dead: after sleep, a bfcache restore, a frozen tab
+// or a failed heartbeat.
 // Events are signals only; the store refetches rows by id.
 
 import { REALTIME_SUBSCRIBE_STATES, type RealtimeChannel, type RealtimePostgresChangesPayload } from '@supabase/supabase-js'
-import { Health } from './health.ts'
+import { traceSignal } from '../debug/timing.ts'
+import { Health, WakeDetector } from './health.ts'
 import type { DropSupabase } from './supabase.ts'
 import type { ChangeSignal, ConnectionStatus } from './types.ts'
 
@@ -13,6 +16,8 @@ export const POLL_INTERVAL_MS = 2_000
 export const LIVE_CHECK_MS = 15_000
 const POLL_BACKOFF_MS = 5_000
 const TICK_MS = 1_000
+/** Focus and visibility often fire together; one catch-up per this window is plenty. */
+const NUDGE_MIN_MS = 1_000
 
 type Row = Record<string, unknown>
 
@@ -73,30 +78,73 @@ export class LiveSync {
       }
     }
 
-    const catchUp = () => {
-      if (!stopped) onChange({ table: 'all' })
+    const catchUp = (reason: string) => {
+      if (!stopped) onChange({ table: 'all', reason })
     }
 
     // --- realtime -------------------------------------------------------
-    const channel: RealtimeChannel = this.supabase.channel(`drop-${this.userId}-${crypto.randomUUID()}`, {
-      config: { postgres_changes_options: { wait: true } },
-    })
-    for (const table of ['items', 'threads', 'thread_items']) {
-      channel.on<Row>('postgres_changes', { event: '*', schema: 'public', table }, (payload) => {
-        const signal = toSignal(table, payload)
-        if (signal && !stopped) onChange(signal)
+    const openChannel = (): RealtimeChannel => {
+      const ch = this.supabase.channel(`drop-${this.userId}-${crypto.randomUUID()}`, {
+        config: { postgres_changes_options: { wait: true } },
       })
-    }
-    channel.subscribe((state) => {
-      if (stopped) return
-      const now = Date.now()
-      if (state === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
-        health.subscribed(now)
-        catchUp() // anything that happened while we weren't listening
-      } else {
-        health.dropped(now)
+      for (const table of ['items', 'threads', 'thread_items']) {
+        ch.on<Row>('postgres_changes', { event: '*', schema: 'public', table }, (payload) => {
+          if (table === 'items' && payload.eventType === 'INSERT') {
+            traceSignal(str(payload.new.id) ?? '', 'live', str(payload.new.created_at))
+          }
+          const signal = toSignal(table, payload)
+          if (signal && !stopped) onChange(signal)
+        })
       }
+      ch.subscribe((state) => {
+        // Ignore a channel we've already replaced.
+        if (stopped || ch !== channel) return
+        const now = Date.now()
+        if (state === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
+          health.subscribed(now)
+          catchUp('subscribed') // anything that happened while we weren't listening
+        } else {
+          health.dropped(now)
+        }
+        report()
+      })
+      return ch
+    }
+    let channel: RealtimeChannel | null = null
+    channel = openChannel()
+
+    /**
+     * Replaces the socket and channel when the old one may be silently dead
+     * (after sleep, a bfcache restore, a frozen tab or a failed heartbeat).
+     * Catches up straight away and polls until the new channel joins.
+     */
+    let rejoining = false
+    const rejoin = async (reason: string) => {
+      if (stopped || rejoining) return
+      rejoining = true
+      health.reconnecting(Date.now())
       report()
+      catchUp(reason)
+      const old = channel
+      channel = null
+      try {
+        // Close the socket first (bounded at ~1.5 s even if half-open), so
+        // leaving the old channel doesn't wait on a dead connection, and the
+        // old socket's teardown can't stop the new one's heartbeat worker.
+        await this.supabase.realtime.disconnect()
+        if (old) await this.supabase.removeChannel(old)
+      } catch {
+        // Whatever state it was in, a fresh channel below starts over.
+      } finally {
+        rejoining = false
+      }
+      if (!stopped) channel = openChannel()
+    }
+
+    // Heartbeats run in a worker (see supabase.ts), so they keep going in
+    // throttled background tabs. A failed one means the socket is gone.
+    this.supabase.realtime.onHeartbeat((status) => {
+      if (status === 'timeout' || status === 'error') void rejoin(`heartbeat-${status}`)
     })
 
     // --- polling ----------------------------------------------------------
@@ -116,9 +164,9 @@ export class LiveSync {
         lastVersion = version
         if (pollFailing) {
           pollFailing = false
-          catchUp() // back online: we may have missed anything
+          catchUp('poll-recovered') // back online: we may have missed anything
         } else if (changed) {
-          catchUp()
+          catchUp('poll')
         }
       } catch {
         pollFailing = true
@@ -152,15 +200,32 @@ export class LiveSync {
     )
     schedulePoll()
 
+    const wake = new WakeDetector(Date.now())
     const ticker = window.setInterval(() => {
-      health.tick(Date.now())
+      const now = Date.now()
+      // Woke from sleep: don't wait for the socket to time out on its own.
+      if (wake.tick(now, document.visibilityState === 'visible')) void rejoin('wake')
+      health.tick(now)
       report()
     }, TICK_MS)
 
     // --- catch up whenever the tab comes back -------------------------------
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') catchUp()
+    let lastNudge = 0
+    const nudge = (reason: string) => {
+      const now = Date.now()
+      if (now - lastNudge < NUDGE_MIN_MS) return
+      lastNudge = now
+      catchUp(reason)
     }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') nudge('visible')
+    }
+    const onFocus = () => nudge('focus')
+    // Restored from the back/forward cache, or unfrozen: the socket is likely dead.
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) void rejoin('pageshow')
+    }
+    const onResume = () => void rejoin('resume')
     const onOnline = () => {
       report()
       void poll()
@@ -170,6 +235,9 @@ export class LiveSync {
       report()
     }
     document.addEventListener('visibilitychange', onVisible)
+    document.addEventListener('resume', onResume)
+    window.addEventListener('focus', onFocus)
+    window.addEventListener('pageshow', onPageShow)
     window.addEventListener('online', onOnline)
     window.addEventListener('offline', onOffline)
 
@@ -181,9 +249,13 @@ export class LiveSync {
       window.clearTimeout(pollTimer)
       window.clearInterval(ticker)
       document.removeEventListener('visibilitychange', onVisible)
+      document.removeEventListener('resume', onResume)
+      window.removeEventListener('focus', onFocus)
+      window.removeEventListener('pageshow', onPageShow)
       window.removeEventListener('online', onOnline)
       window.removeEventListener('offline', onOffline)
-      void this.supabase.removeChannel(channel)
+      this.supabase.realtime.onHeartbeat(() => {})
+      if (channel) void this.supabase.removeChannel(channel)
     }
   }
 }
