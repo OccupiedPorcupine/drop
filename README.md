@@ -43,6 +43,7 @@ All encryption happens in the browser with WebCrypto (`src/core/`).
 | Whether an item is text or a file | `items.kind` |
 | Sizes: envelope length (roughly the text length plus file-name length) and the exact file size after compression | `items.envelope`, `size_bytes`, `chunk_count`, Storage object sizes |
 | How many threads exist and which items are pinned to which | `threads`, `thread_items` |
+| A copy of each change (the encrypted row, or just ids for deletes and pins), kept for about 3 days, even after the item is deleted | `realtime.messages` (the broadcast fast path) |
 | IP addresses, user agents and request timing | Supabase and GitHub Pages logs |
 
 The server could also delete data, or replay an older version of a row, but it cannot read or forge content without the passphrase.
@@ -70,6 +71,7 @@ Everything the backend needs lives in `supabase/migrations/`, so it can be rebui
 | `…000300_realtime.sql` | publishes `items`, `threads`, `thread_items` to Realtime |
 | `…000100_expiry_and_sync.sql` | file expiry computed in the database (on insert, pin, unpin and thread delete); `set_retention()`; the `sync_state` change counter that polling reads |
 | `…000200_expired_items.sql` | `expired_items()`: which files have expired, by the database's clock rather than the device's |
+| `…000100_broadcast_rows.sql` | triggers that broadcast each change, with the encrypted row, on the private topic `user:<uid>`; the `realtime.messages` policy that lets only that user, at `aal2`, receive it |
 
 Every RLS policy, on tables and on storage, requires the row (or the storage folder) to belong to the caller **and** the session to be `aal2` (password + TOTP). A password-only session can read or write nothing.
 
@@ -104,7 +106,11 @@ VITE_SUPABASE_KEY=sb_publishable_…
 
 ## How live updates work
 
-- **Live:** Supabase Realtime `postgres_changes` on items, threads and pins. Events are treated as signals: the app refetches the row by id rather than trusting the payload.
+- **Live:** each device joins one private Realtime channel, `user:<uid>`. Realtime only lets that user, at `aal2`, join it (a policy on `realtime.messages`). The channel carries two streams:
+  - **Broadcast (fast path):** a trigger on items, threads and pins sends the changed row as the app reads it, envelope still encrypted, so the receiver decrypts it without a refetch. Rows with an envelope over 64 KiB, and deletes, are sent as ids only. Supabase keeps these messages for about 3 days.
+  - **`postgres_changes`:** id-only signals; the app refetches the row by id. Kept as a second path in case a broadcast is lost (`realtime.send` turns its errors into warnings and never fails the write).
+
+  Whichever arrives first is applied. The other is skipped by id and `updated_at` without a refetch, and a deleted id is never brought back by a late upsert. Either way, content is only trusted once it decrypts: the AAD binds every envelope to its id.
 - **Fallback:** if the websocket hasn't joined within 5 s, or drops 3 times in 2 minutes, the app polls. Every 2 s it reads one tiny row (`sync_state.version`, bumped by a trigger on every change). Only when that moves does it fetch rows changed since the last one it saw, plus a row count to notice deletes. It goes back to Live once the websocket has held for 30 s. While Live it still reads the counter every 15 s, so a socket that's connected but silent can't leave the view stale for long.
 - **Background tabs:** the Realtime heartbeat runs in a small Web Worker (`public/realtime-worker.js`, served from our own origin, allowed by `worker-src 'self'`). Hidden tabs throttle ordinary timers enough for the server to drop the socket, but worker timers keep going.
 - **Replacing a dead socket:** the app closes the socket and joins a fresh channel straight away, catching up and polling until it's back, when:
