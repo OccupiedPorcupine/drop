@@ -4,9 +4,10 @@
 // it may be silently dead: after sleep, a bfcache restore, a frozen tab
 // or a failed heartbeat.
 //
-// One private channel per user, 'user:<uid>', carries two streams:
-// - a broadcast from a database trigger with the changed row itself
-//   (envelope still ciphertext), so the receiver skips the refetch;
+// Two streams arrive for each change:
+// - a broadcast from a database trigger on the private topic 'user:<uid>'
+//   with the changed row itself (envelope still ciphertext), so the
+//   receiver skips the refetch;
 // - postgres_changes, id-only signals the store refetches by id.
 // Whichever arrives first wins; the store skips the other by id + updated_at.
 
@@ -155,24 +156,22 @@ export class LiveSync {
     }
 
     // --- realtime -------------------------------------------------------
-    const topic = `user:${this.userId}`
-    const openChannel = async (): Promise<void> => {
-      // realtime-js hands back an existing channel for a repeated topic, so
-      // make sure an old one (React StrictMode, a rejoin) is fully gone.
-      const stale = this.supabase.getChannels().find((c) => c.topic === `realtime:${topic}`)
-      if (stale) await this.supabase.removeChannel(stale)
-      if (stopped) return
-      const ch = this.supabase.channel(topic, {
-        // Private: Realtime checks the realtime.messages policy (own topic, aal2) on join.
-        config: { private: true, postgres_changes_options: { wait: true } },
-      })
-      ch.on('broadcast', { event: 'change' }, ({ payload }) => {
-        const signal = fromBroadcast(payload)
-        if (!signal || stopped) return
-        if (signal.table === 'items' && signal.row && signal.op === 'upsert') {
-          traceSignal(signal.id, 'broadcast', signal.row.createdAt)
-        }
-        onChange(signal)
+    // Two channels on one socket:
+    // - `changes` (public, random topic): postgres_changes. It decides Live
+    //   vs Polling, exactly as before the fast path existed.
+    // - `fast` (private, 'user:<uid>'): the broadcast rows. A bonus only:
+    //   if it can't join (e.g. the migration isn't applied yet), nothing
+    //   else is affected and it's retried at the next rejoin. It joins only
+    //   once `changes` has: Phoenix handles joins on a socket one at a time,
+    //   and a refused private join takes seconds to come back.
+    const fastTopic = `user:${this.userId}`
+    let changes: RealtimeChannel | null = null
+    let fast: RealtimeChannel | null = null
+    let fastRefused = false
+
+    const openChanges = () => {
+      const ch = this.supabase.channel(`drop-${this.userId}-${crypto.randomUUID()}`, {
+        config: { postgres_changes_options: { wait: true } },
       })
       for (const table of ['items', 'threads', 'thread_items']) {
         ch.on<Row>('postgres_changes', { event: '*', schema: 'public', table }, (payload) => {
@@ -183,25 +182,54 @@ export class LiveSync {
           if (signal && !stopped) onChange(signal)
         })
       }
-      channel = ch
+      changes = ch
       ch.subscribe((state) => {
         // Ignore a channel we've already replaced.
-        if (stopped || ch !== channel) return
+        if (stopped || ch !== changes) return
         const now = Date.now()
         if (state === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
           health.subscribed(now)
           catchUp('subscribed') // anything that happened while we weren't listening
+          if (!fast && !fastRefused) void openFast()
         } else {
           health.dropped(now)
         }
         report()
       })
     }
-    let channel: RealtimeChannel | null = null
-    void openChannel()
+
+    const openFast = async () => {
+      // realtime-js hands back an existing channel for a repeated topic, so
+      // make sure an old one (React StrictMode, a rejoin) is fully gone.
+      const stale = this.supabase.getChannels().find((c) => c.topic === `realtime:${fastTopic}`)
+      if (stale) await this.supabase.removeChannel(stale)
+      if (stopped) return
+      // Private: Realtime checks the realtime.messages policy (own topic, aal2) on join.
+      const ch = this.supabase.channel(fastTopic, { config: { private: true } })
+      ch.on('broadcast', { event: 'change' }, ({ payload }) => {
+        const signal = fromBroadcast(payload)
+        if (!signal || stopped) return
+        if (signal.table === 'items' && signal.row && signal.op === 'upsert') {
+          traceSignal(signal.id, 'broadcast', signal.row.createdAt)
+        }
+        onChange(signal)
+      })
+      fast = ch
+      ch.subscribe((state, err) => {
+        if (stopped || ch !== fast) return
+        // Not allowed to join: stop retrying until the next rejoin.
+        if (state === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR && /unauthori[sz]ed/i.test(err?.message ?? '')) {
+          fast = null
+          fastRefused = true
+          void this.supabase.removeChannel(ch)
+        }
+      })
+    }
+
+    openChanges()
 
     /**
-     * Replaces the socket and channel when the old one may be silently dead
+     * Replaces the socket and channels when the old ones may be silently dead
      * (after sleep, a bfcache restore, a frozen tab or a failed heartbeat).
      * Catches up straight away and polls until the new channel joins.
      */
@@ -212,20 +240,23 @@ export class LiveSync {
       health.reconnecting(Date.now())
       report()
       catchUp(reason)
-      const old = channel
-      channel = null
+      const old = [changes, fast]
+      changes = null
+      fast = null
       try {
         // Close the socket first (bounded at ~1.5 s even if half-open), so
-        // leaving the old channel doesn't wait on a dead connection, and the
+        // leaving the old channels doesn't wait on a dead connection, and the
         // old socket's teardown can't stop the new one's heartbeat worker.
         await this.supabase.realtime.disconnect()
-        if (old) await this.supabase.removeChannel(old)
+        for (const ch of old) if (ch) await this.supabase.removeChannel(ch)
       } catch {
-        // Whatever state it was in, a fresh channel below starts over.
+        // Whatever state they were in, fresh channels below start over.
       } finally {
         rejoining = false
       }
-      if (!stopped) await openChannel()
+      if (stopped) return
+      fastRefused = false
+      openChanges()
     }
 
     // Heartbeats run in a worker (see supabase.ts), so they keep going in
@@ -342,7 +373,7 @@ export class LiveSync {
       window.removeEventListener('online', onOnline)
       window.removeEventListener('offline', onOffline)
       this.supabase.realtime.onHeartbeat(() => {})
-      if (channel) void this.supabase.removeChannel(channel)
+      for (const ch of [changes, fast]) if (ch) void this.supabase.removeChannel(ch)
     }
   }
 }

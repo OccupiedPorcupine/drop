@@ -106,11 +106,11 @@ VITE_SUPABASE_KEY=sb_publishable_…
 
 ## How live updates work
 
-- **Live:** each device joins one private Realtime channel, `user:<uid>`. Realtime only lets that user, at `aal2`, join it (a policy on `realtime.messages`). The channel carries two streams:
-  - **Broadcast (fast path):** a trigger on items, threads and pins sends the changed row as the app reads it, envelope still encrypted, so the receiver decrypts it without a refetch. Rows with an envelope over 64 KiB, and deletes, are sent as ids only. Supabase keeps these messages for about 3 days.
-  - **`postgres_changes`:** id-only signals; the app refetches the row by id. Kept as a second path in case a broadcast is lost (`realtime.send` turns its errors into warnings and never fails the write).
+- **Live:** two Realtime streams carry each change, on one websocket:
+  - **Broadcast (fast path):** a trigger on items, threads and pins sends the changed row as the app reads it, envelope still encrypted, on the private channel `user:<uid>`. The receiver decrypts it without a refetch. Rows with an envelope over 64 KiB, and deletes, are sent as ids only. Only that user, at `aal2`, may join the channel: a policy on `realtime.messages`. Supabase keeps these messages for about 3 days.
+  - **`postgres_changes`:** id-only signals on a separate public channel; the app refetches the row by id. It's kept as a second path in case a broadcast is lost (`realtime.send` turns its errors into warnings and never fails the write). This channel decides Live vs Polling.
 
-  Whichever arrives first is applied. The other is skipped by id and `updated_at` without a refetch, and a deleted id is never brought back by a late upsert. Either way, content is only trusted once it decrypts: the AAD binds every envelope to its id.
+  Whichever arrives first is applied. The other is skipped by id and `updated_at` without a refetch, and a deleted id is never brought back by a late upsert. Either way, content is only trusted once it decrypts: the AAD binds every envelope to its id. The private channel joins after the other one. If it's refused (for example, before the migration is applied), the app carries on with `postgres_changes` alone and tries again at the next reconnect.
 - **Fallback:** if the websocket hasn't joined within 5 s, or drops 3 times in 2 minutes, the app polls. Every 2 s it reads one tiny row (`sync_state.version`, bumped by a trigger on every change). Only when that moves does it fetch rows changed since the last one it saw, plus a row count to notice deletes. It goes back to Live once the websocket has held for 30 s. While Live it still reads the counter every 15 s, so a socket that's connected but silent can't leave the view stale for long.
 - **Background tabs:** the Realtime heartbeat runs in a small Web Worker (`public/realtime-worker.js`, served from our own origin, allowed by `worker-src 'self'`). Hidden tabs throttle ordinary timers enough for the server to drop the socket, but worker timers keep going.
 - **Replacing a dead socket:** the app closes the socket and joins a fresh channel straight away, catching up and polling until it's back, when:
