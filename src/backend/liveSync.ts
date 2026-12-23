@@ -1,5 +1,6 @@
 // Live updates: Supabase Realtime postgres_changes when the websocket
-// works, polling the sync_state counter every 2 s when it doesn't.
+// works, polling the sync_state counter every 2 s when it doesn't (and
+// every 15 s while Live, as a backstop).
 // Events are signals only; the store refetches rows by id.
 
 import { REALTIME_SUBSCRIBE_STATES, type RealtimeChannel, type RealtimePostgresChangesPayload } from '@supabase/supabase-js'
@@ -8,10 +9,17 @@ import type { DropSupabase } from './supabase.ts'
 import type { ChangeSignal, ConnectionStatus } from './types.ts'
 
 export const POLL_INTERVAL_MS = 2_000
+/** While Live, still check the counter this often, in case the socket is up but silent. */
+export const LIVE_CHECK_MS = 15_000
 const POLL_BACKOFF_MS = 5_000
 const TICK_MS = 1_000
 
 type Row = Record<string, unknown>
+
+/** Whether the counter should be read now: every tick while polling, every LIVE_CHECK_MS while Live. */
+export function pollDue(shouldPoll: boolean, lastPollAt: number, now: number): boolean {
+  return shouldPoll || now - lastPollAt >= LIVE_CHECK_MS
+}
 
 function str(value: unknown): string | null {
   return typeof value === 'string' ? value : null
@@ -54,6 +62,7 @@ export class LiveSync {
     let lastVersion: number | null = null
     let pollTimer: number | undefined
     let polling = false
+    let lastPollAt = Date.now()
 
     const report = () => {
       const offline = !navigator.onLine || (pollFailing && health.shouldPoll)
@@ -100,6 +109,7 @@ export class LiveSync {
     const poll = async () => {
       if (stopped || polling) return
       polling = true
+      lastPollAt = Date.now()
       try {
         const version = await readVersion()
         const changed = lastVersion !== null && version !== lastVersion
@@ -123,7 +133,7 @@ export class LiveSync {
       if (stopped) return
       pollTimer = window.setTimeout(
         () => {
-          const run = health.shouldPoll ? poll() : Promise.resolve()
+          const run = pollDue(health.shouldPoll, lastPollAt, Date.now()) ? poll() : Promise.resolve()
           void run.finally(schedulePoll)
         },
         pollFailing ? POLL_BACKOFF_MS : POLL_INTERVAL_MS,
