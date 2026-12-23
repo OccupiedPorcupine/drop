@@ -35,7 +35,13 @@ export function Composer({
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    registerHandle({ addFiles: (added) => setFiles((prev) => [...prev, ...added]) })
+    registerHandle({
+      addFiles: (added) => {
+        setFiles((prev) => [...prev, ...added])
+        // So Enter sends them straight away.
+        textareaRef.current?.focus()
+      },
+    })
   }, [registerHandle])
 
   // Grow with the content, up to a limit.

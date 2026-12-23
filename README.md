@@ -13,7 +13,7 @@ A private, end-to-end encrypted drop box for moving text, snippets, screenshots 
 3. **Unlock** with your passphrase. The very first unlock creates it. **A lost passphrase means all data is gone.**
 4. **Send:**
    - Type and press Enter; Shift+Enter adds a new line. Markdown and code blocks render, and pasted code without fences is shown as code.
-   - Paste a screenshot, drag files in, or use the paperclip. Large images are re-encoded to WebP (JPEG on Safari) unless you tick "Send original".
+   - Paste a screenshot, drop files anywhere on the window, or use the paperclip. Dropped files are attached to the message; press Enter to send. Large images are re-encoded to WebP (JPEG on Safari) unless you tick "Send original".
 5. **Threads** are pinboards. The Inbox shows everything; a thread shows only what's pinned to it, and one item can be pinned to several. Sending while viewing a thread pins to it.
 6. **Expiry:** unpinned files expire after the retention period (30 days by default; also 7, 90 or forever, in Settings). Pinned files and text never expire. Whichever device is open deletes expired files: on unlock and every 6 hours.
 7. **Locking:** double-tap Esc, press Lock, or leave the app idle for 120 minutes (configurable). Content also blurs when the window loses focus.

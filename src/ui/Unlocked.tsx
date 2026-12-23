@@ -1,7 +1,7 @@
 // The unlocked app. Everything decrypted lives in the Vault created here,
 // so unmounting this (lock or sign-out) drops all of it.
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { LiveSync } from '../backend/liveSync.ts'
 import { SupabaseBackend } from '../backend/supabaseBackend.ts'
 import type { DropSupabase } from '../backend/supabase.ts'
@@ -11,6 +11,7 @@ import { useDoubleEscape, useIdleLock } from '../session/locking.ts'
 import { Vault, type Item, type Thread } from '../store/vault.ts'
 import { Composer, type ComposerHandle } from './Composer.tsx'
 import { ConfirmDialog, Lightbox, PinDialog, ThreadNameDialog } from './dialogs.tsx'
+import { droppedFiles, useWindowFileDrop } from './fileDrop.ts'
 import { ItemView, UploadView, type ItemActions } from './ItemView.tsx'
 import { Button, Spinner, cx, inputClass } from './kit.tsx'
 import { SettingsDialog } from './Settings.tsx'
@@ -83,9 +84,16 @@ export function Unlocked({
   const [searchThread, setSearchThread] = useState<string>('all')
   const [limit, setLimit] = useState(PAGE_SIZE)
   const [dialog, setDialog] = useState<DialogState>(null)
-  const [dragging, setDragging] = useState(false)
   const composerRef = useRef<ComposerHandle | null>(null)
-  const registerComposer = useCallback((h: ComposerHandle) => (composerRef.current = h), [])
+  // Files dropped while the composer is hidden (searching), handed over when it mounts.
+  const pendingFiles = useRef<File[]>([])
+  const registerComposer = useCallback((h: ComposerHandle) => {
+    composerRef.current = h
+    if (pendingFiles.current.length > 0) {
+      h.addFiles(pendingFiles.current)
+      pendingFiles.current = []
+    }
+  }, [])
 
   const threadsById = useMemo(() => new Map(snap.threads.map((t) => [t.id, t])), [snap.threads])
   const currentThread = view.kind === 'thread' ? threadsById.get(view.id) : undefined
@@ -139,18 +147,18 @@ export function Unlocked({
     [vault, threadId],
   )
 
-  const onDragOver = (e: DragEvent) => {
-    if (!e.dataTransfer.types.includes('Files')) return
-    e.preventDefault()
-    setDragging(true)
-  }
-  const onDrop = (e: DragEvent) => {
-    if (!e.dataTransfer.types.includes('Files')) return
-    e.preventDefault()
-    setDragging(false)
-    const files = [...e.dataTransfer.files]
-    if (files.length) composerRef.current?.addFiles(files)
-  }
+  const dragging = useWindowFileDrop((dt) => {
+    const { files, folders } = droppedFiles(dt)
+    if (folders > 0) vault.toast(folders === 1 ? 'Folders can’t be sent. Zip it first.' : 'Folders can’t be sent. Zip them first.')
+    if (files.length === 0) return
+    if (searching) {
+      // The composer isn't shown while searching: leave search, attach once it's back.
+      pendingFiles.current.push(...files)
+      setQuery('')
+    } else {
+      composerRef.current?.addFiles(files)
+    }
+  })
 
   const title = searching ? 'Search' : currentThread ? currentThread.name : 'Inbox'
 
@@ -170,12 +178,7 @@ export function Unlocked({
         onSignOut={onSignOut}
       />
 
-      <main
-        className="relative flex min-w-0 flex-1 flex-col"
-        onDragOver={onDragOver}
-        onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)}
-        onDrop={onDrop}
-      >
+      <main className="relative flex min-w-0 flex-1 flex-col">
         <header className="flex items-center gap-2 border-b border-zinc-200 bg-white/80 px-3 py-2 backdrop-blur dark:border-zinc-800 dark:bg-zinc-950/80">
           <Button variant="ghost" className="px-2 md:hidden" aria-label="Open menu" onClick={() => setDrawerOpen(true)}>
             <svg viewBox="0 0 20 20" className="size-5" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
@@ -278,14 +281,10 @@ export function Unlocked({
           />
         )}
 
-        {dragging && (
-          <div className="pointer-events-none absolute inset-2 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-sky-500 bg-sky-500/10 text-sm font-medium text-sky-700 dark:text-sky-300">
-            Drop files to attach
-          </div>
-        )}
-
         <Toasts toasts={snap.toasts} onDismiss={(id) => vault.dismissToast(id)} />
       </main>
+
+      {dragging && <DropOverlay target={currentThread ? currentThread.name : 'Inbox'} />}
 
       {dialog?.kind === 'pin' && (
         <PinDialog
@@ -407,6 +406,21 @@ function Toasts({
           </button>
         </div>
       ))}
+    </div>
+  )
+}
+
+/** Covers the whole window while files are dragged over it. */
+function DropOverlay({ target }: { target: string }) {
+  return (
+    <div className="pointer-events-none fixed inset-0 z-[100] flex items-center justify-center bg-white/70 p-4 backdrop-blur-sm dark:bg-zinc-950/70">
+      <div className="flex h-full w-full flex-col items-center justify-center gap-2 rounded-3xl border-2 border-dashed border-sky-500 bg-sky-500/5 text-center">
+        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-12 w-12 text-sky-500" fill="none" stroke="currentColor" strokeWidth="1.5">
+          <path strokeLinecap="round" strokeLinejoin="round" d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+        </svg>
+        <p className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">Drop files to send to {target}</p>
+        <p className="text-sm text-zinc-500">They’re attached to your message. Press Enter to send.</p>
+      </div>
     </div>
   )
 }
