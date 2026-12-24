@@ -1,10 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { authStage, signIn, signOut, startTotpEnrollment, verifyTotp, type TotpEnrollment } from './backend/auth.ts'
 import { clearSessions, moveSession, sessionStorageFor, supabaseFor } from './backend/supabase.ts'
 import { createVaultMeta, getVaultMeta, type RetentionDays, type VaultMeta } from './backend/vaultMeta.ts'
-import { createVault, unlockVault } from './core/vault.ts'
-import { clearPrefs, defaultPrefs, loadPrefs, savePrefs, type DevicePrefs } from './prefs.ts'
-import { usePrivacyBlur } from './session/locking.ts'
+import { checkVaultKey, createVault, unlockVault } from './core/vault.ts'
+import { clearPrefs, defaultPrefs, loadPrefs, remembersUnlock, savePrefs, type DevicePrefs } from './prefs.ts'
+import { usePrivacyBlur, type LockReason } from './session/locking.ts'
+import { forgetIfIdle, forgetKey, recallKey, rememberKey } from './session/rememberedKey.ts'
 import { revokeAllObjectUrls } from './session/objectUrls.ts'
 import {
   DeviceSetupScreen,
@@ -68,11 +69,24 @@ function Gate({ prefs, onPrefsChange }: { prefs: DevicePrefs; onPrefsChange: (p:
   // Changing the device mode reloads the page, so this never changes under us.
   const supabase = supabaseFor(prefs.mode)
   const [state, setState] = useState<GateState>({ k: 'loading' })
+  const remember = remembersUnlock(prefs)
+
+  // refresh() reads prefs through a ref: it must stay stable, because a new
+  // auth listener would replay INITIAL_SESSION and re-run the whole gate.
+  const prefsRef = useRef(prefs)
+  useEffect(() => {
+    prefsRef.current = prefs
+  })
 
   const refresh = useCallback(async () => {
     try {
+      const current = prefsRef.current
+      if (!remembersUnlock(current)) await forgetKey()
       const auth = await authStage(supabase)
-      if (auth.stage === 'signed-out') return setState({ k: 'signed-out' })
+      if (auth.stage === 'signed-out') {
+        await forgetKey()
+        return setState({ k: 'signed-out' })
+      }
       if (auth.stage === 'mfa-verify') return setState({ k: 'mfa-verify', factorId: auth.factorId })
       if (auth.stage === 'mfa-enroll') {
         setState({ k: 'mfa-enroll', enrollment: null })
@@ -80,7 +94,17 @@ function Gate({ prefs, onPrefsChange }: { prefs: DevicePrefs; onPrefsChange: (p:
         return setState({ k: 'mfa-enroll', enrollment })
       }
       const meta = await getVaultMeta(supabase)
-      setState(meta ? { k: 'locked', userId: auth.userId, meta } : { k: 'vault-setup', userId: auth.userId })
+      if (!meta) return setState({ k: 'vault-setup', userId: auth.userId })
+      if (remembersUnlock(current)) {
+        // Trusted device: a key kept from an earlier unlock skips the passphrase,
+        // as long as it's fresh and still opens this vault.
+        const key = await recallKey(auth.userId, Date.now(), current.idleLockMinutes * 60_000)
+        if (key && (await checkVaultKey(key, meta.params))) {
+          return setState({ k: 'unlocked', session: { supabase, userId: auth.userId, key, meta } })
+        }
+        if (key) await forgetKey()
+      }
+      setState({ k: 'locked', userId: auth.userId, meta })
     } catch (error) {
       setState({ k: 'error', message: errorMessage(error) })
     }
@@ -92,6 +116,7 @@ function Gate({ prefs, onPrefsChange }: { prefs: DevicePrefs; onPrefsChange: (p:
       // lock): defer the first check until it returns.
       if (event === 'INITIAL_SESSION') setTimeout(() => void refresh(), 0)
       if (event === 'SIGNED_OUT') {
+        void forgetKey()
         revokeAllObjectUrls()
         setState({ k: 'signed-out' })
       }
@@ -99,13 +124,27 @@ function Gate({ prefs, onPrefsChange }: { prefs: DevicePrefs; onPrefsChange: (p:
     return () => data.subscription.unsubscribe()
   }, [supabase, refresh])
 
+  // Keep the key on trusted devices once unlocked (and drop it if the
+  // setting is turned off while unlocked).
+  const unlocked = state.k === 'unlocked' ? state.session : null
+  useEffect(() => {
+    if (!unlocked) return
+    if (remember) void rememberKey(unlocked.userId, unlocked.key, Date.now())
+    else void forgetKey()
+  }, [unlocked, remember])
+
   const doSignOut = useCallback(() => {
+    void forgetKey()
     revokeAllObjectUrls()
     setState({ k: 'loading' })
     void signOut(supabase).finally(() => setState({ k: 'signed-out' }))
   }, [supabase])
 
-  const lock = useCallback(() => {
+  const lock = useCallback((reason?: LockReason) => {
+    // Lock and double-Esc forget the kept key. An idle lock only forgets it if
+    // no other tab has been used meanwhile.
+    if (reason === 'idle') void forgetIfIdle(Date.now(), prefsRef.current.idleLockMinutes * 60_000)
+    else void forgetKey()
     // Dropping the session object drops the key and every decrypted value
     // held under it; object URLs need revoking explicitly.
     revokeAllObjectUrls()
@@ -136,7 +175,7 @@ function Gate({ prefs, onPrefsChange }: { prefs: DevicePrefs; onPrefsChange: (p:
           onResetDevice={() => {
             clearPrefs()
             clearSessions()
-            window.location.reload()
+            void forgetKey().finally(() => window.location.reload())
           }}
         />
       )

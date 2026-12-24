@@ -1,5 +1,6 @@
 // Passphrase -> PBKDF2-SHA256 (600k) -> non-extractable AES-GCM-256 key.
-// The key lives only in memory; nothing here persists anything.
+// Nothing here persists anything. (Trusted devices may keep the key across
+// reloads: see session/rememberedKey.ts.)
 
 import { context, seal, unseal } from './aead.ts'
 import { bytesEqual, randomBytes, utf8, type Bytes } from './bytes.ts'
@@ -47,15 +48,20 @@ export async function createVault(passphrase: string): Promise<{ params: VaultPa
   return { params: { kdfSalt, kdfIterations: KDF_ITERATIONS, keyCheck }, key }
 }
 
-/** Unlock: derive, then prove the key by decrypting key_check. Throws WrongPassphraseError. */
-export async function unlockVault(passphrase: string, params: VaultParams): Promise<CryptoKey> {
-  const key = await deriveVaultKey(passphrase, params.kdfSalt, params.kdfIterations)
+/** True when the key decrypts this vault's key_check. */
+export async function checkVaultKey(key: CryptoKey, params: VaultParams): Promise<boolean> {
   let plaintext: Bytes
   try {
     plaintext = await unseal(key, params.keyCheck, context.keyCheck())
   } catch {
-    throw new WrongPassphraseError()
+    return false
   }
-  if (!bytesEqual(plaintext, utf8(KEY_CHECK_PLAINTEXT))) throw new WrongPassphraseError()
+  return bytesEqual(plaintext, utf8(KEY_CHECK_PLAINTEXT))
+}
+
+/** Unlock: derive, then prove the key by decrypting key_check. Throws WrongPassphraseError. */
+export async function unlockVault(passphrase: string, params: VaultParams): Promise<CryptoKey> {
+  const key = await deriveVaultKey(passphrase, params.kdfSalt, params.kdfIterations)
+  if (!(await checkVaultKey(key, params))) throw new WrongPassphraseError()
   return key
 }

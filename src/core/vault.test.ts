@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { context, seal, unseal } from './aead.ts'
 import { fromUtf8, randomBytes, utf8 } from './bytes.ts'
 import { DropError, WrongPassphraseError } from './errors.ts'
-import { KDF_ITERATIONS, KEY_CHECK_PLAINTEXT, createVault, deriveVaultKey, unlockVault } from './vault.ts'
+import { KDF_ITERATIONS, KEY_CHECK_PLAINTEXT, checkVaultKey, createVault, deriveVaultKey, unlockVault } from './vault.ts'
 
 // Each derivation runs the real 600k-iteration PBKDF2, so allow some time.
 describe('vault', { timeout: 30_000 }, () => {
@@ -38,6 +38,13 @@ describe('vault', { timeout: 30_000 }, () => {
     await expect(deriveVaultKey('p', salt, 1000)).rejects.toBeInstanceOf(DropError)
     await expect(deriveVaultKey('p', salt, KDF_ITERATIONS + 0.5)).rejects.toBeInstanceOf(DropError)
     await expect(deriveVaultKey('p', randomBytes(8), KDF_ITERATIONS)).rejects.toBeInstanceOf(DropError)
+  })
+
+  it('checks a kept key against the vault it should open', async () => {
+    const a = await createVault('one')
+    const b = await createVault('two')
+    expect(await checkVaultKey(a.key, a.params)).toBe(true)
+    expect(await checkVaultKey(b.key, a.params)).toBe(false)
   })
 
   it('refuses an empty passphrase at setup', async () => {

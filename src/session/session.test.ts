@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clampIdleMinutes, defaultPrefs, loadPrefs, parsePrefs, savePrefs } from '../prefs.ts'
+import { clampIdleMinutes, defaultPrefs, loadPrefs, parsePrefs, remembersUnlock, savePrefs } from '../prefs.ts'
 import { resolveTheme } from '../ui/theme.ts'
 import { createDoubleTapDetector, isIdle } from './locking.ts'
 
@@ -22,11 +22,30 @@ describe('device prefs', () => {
     expect([...storage.raw.keys()]).toEqual(['drop:device'])
   })
 
-  it('defaults to a 120-minute idle lock and blur on', () => {
+  it('defaults trusted devices to a 2-day idle lock that survives reloads', () => {
     const prefs = defaultPrefs('trusted', 'Mac')
-    expect(prefs.idleLockMinutes).toBe(120)
+    expect(prefs.idleLockMinutes).toBe(2 * 24 * 60)
+    expect(remembersUnlock(prefs)).toBe(true)
     expect(prefs.blurOnSwitch).toBe(true)
     expect(prefs.theme).toBe('system')
+  })
+
+  it('defaults untrusted devices to a 120-minute idle lock that never survives a reload', () => {
+    const prefs = defaultPrefs('untrusted', 'Dev box')
+    expect(prefs.idleLockMinutes).toBe(120)
+    expect(remembersUnlock(prefs)).toBe(false)
+    expect(remembersUnlock({ ...prefs, rememberUnlock: true })).toBe(false)
+    expect(parsePrefs({ mode: 'untrusted', rememberUnlock: true })?.rememberUnlock).toBe(false)
+  })
+
+  it('moves trusted devices still on the old 120-minute default to 2 days, once', () => {
+    expect(parsePrefs({ mode: 'trusted', idleLockMinutes: 120 })).toMatchObject({ idleLockMinutes: 2880, rememberUnlock: true })
+    expect(parsePrefs({ mode: 'trusted', idleLockMinutes: 30 })?.idleLockMinutes).toBe(30)
+    expect(parsePrefs({ mode: 'untrusted', idleLockMinutes: 120 })?.idleLockMinutes).toBe(120)
+    // Once saved under the new version, a chosen 120 stays 120.
+    const storage = memoryStorage()
+    savePrefs({ ...defaultPrefs('trusted', 'Mac'), idleLockMinutes: 120 }, storage)
+    expect(loadPrefs(storage)?.idleLockMinutes).toBe(120)
   })
 
   it('rejects storage without a valid mode, and repairs bad fields', () => {
@@ -42,10 +61,11 @@ describe('device prefs', () => {
     expect(loadPrefs(storage)).toBeNull()
   })
 
-  it('clamps idle minutes to 1 minute .. 24 hours', () => {
-    expect(clampIdleMinutes(0)).toBe(1)
-    expect(clampIdleMinutes(90)).toBe(90)
-    expect(clampIdleMinutes(100_000)).toBe(1440)
+  it('clamps idle minutes to 1 minute .. 2 days (trusted) or 24 hours (untrusted)', () => {
+    expect(clampIdleMinutes(0, 'trusted')).toBe(1)
+    expect(clampIdleMinutes(90, 'untrusted')).toBe(90)
+    expect(clampIdleMinutes(100_000, 'trusted')).toBe(2880)
+    expect(clampIdleMinutes(100_000, 'untrusted')).toBe(1440)
   })
 })
 

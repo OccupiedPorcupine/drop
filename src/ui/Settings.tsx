@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import type { RetentionDays } from '../backend/vaultMeta.ts'
-import { clampIdleMinutes, MAX_DEVICE_LABEL, type DevicePrefs } from '../prefs.ts'
+import { clampIdleMinutes, defaultPrefs, MAX_DEVICE_LABEL, maxIdleMinutes, type DevicePrefs } from '../prefs.ts'
 import type { Vault } from '../store/vault.ts'
 import { ConfirmDialog, Modal } from './dialogs.tsx'
+import { describeMinutes } from './format.ts'
 import { Button, inputClass } from './kit.tsx'
 
 const RETENTION_OPTIONS: { value: RetentionDays; label: string }[] = [
@@ -79,22 +80,39 @@ export function SettingsDialog({
           </select>
         </Row>
 
-        <Row label="Lock after idle" hint="Minutes without input on this device. Double-tap Esc locks instantly.">
+        <Row
+          label="Lock after idle"
+          hint={`Minutes without input on this device (now ${describeMinutes(prefs.idleLockMinutes)}). Double-tap Esc locks instantly.`}
+        >
           <input
             className={`${inputClass} w-24 py-1.5`}
             type="number"
             min={1}
-            max={1440}
+            max={maxIdleMinutes(prefs.mode)}
             aria-label="Idle lock minutes"
             value={idle}
             onChange={(e) => setIdle(e.target.value)}
             onBlur={() => {
-              const minutes = clampIdleMinutes(Number(idle) || prefs.idleLockMinutes)
+              const minutes = clampIdleMinutes(Number(idle) || prefs.idleLockMinutes, prefs.mode)
               setIdle(String(minutes))
               update({ idleLockMinutes: minutes })
             }}
           />
         </Row>
+
+        {prefs.mode === 'trusted' && (
+          <Row
+            label="Stay unlocked after reload"
+            hint="Keeps the key in this browser (it can’t be copied out) until the idle limit passes. Lock or sign out forgets it."
+          >
+            <input
+              type="checkbox"
+              aria-label="Stay unlocked after reload"
+              checked={prefs.rememberUnlock}
+              onChange={(e) => update({ rememberUnlock: e.target.checked })}
+            />
+          </Row>
+        )}
 
         <Row label="Blur when switching away" hint="Hides content when this window loses focus.">
           <input
@@ -195,11 +213,15 @@ export function SettingsDialog({
           title={pendingMode === 'trusted' ? 'Trust this device?' : 'Make this device untrusted?'}
           body={
             pendingMode === 'trusted'
-              ? 'Your sign-in will be kept in this browser until you sign out. The page reloads.'
-              : 'Your sign-in moves out of long-term storage and ends when this tab closes. The page reloads.'
+              ? 'Your sign-in will be kept in this browser until you sign out, and Drop stays unlocked across reloads until 2 days pass without use. The page reloads.'
+              : 'Your sign-in moves out of long-term storage and ends when this tab closes, and the passphrase is asked for after every reload. The page reloads.'
           }
           confirmLabel="Switch"
-          onConfirm={() => update({ mode: pendingMode })}
+          onConfirm={() => {
+            // Take the new mode's defaults for the settings that depend on it.
+            const { idleLockMinutes, rememberUnlock } = defaultPrefs(pendingMode, prefs.deviceLabel)
+            update({ mode: pendingMode, idleLockMinutes, rememberUnlock })
+          }}
           onClose={() => setPendingMode(null)}
         />
       )}
