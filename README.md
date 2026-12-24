@@ -8,15 +8,15 @@ A private, end-to-end encrypted drop box for moving text, snippets, screenshots 
 
 ## Using it
 
-1. **First visit in a browser:** say whether the device is **trusted** (your own Mac or phone: stays signed in) or **untrusted** (a machine you don't control: closing the tab signs out), and give it a label like "Mac" or "Dev box".
+1. **First visit in a browser:** say whether the device is **trusted** (your own Mac or phone: stays signed in, and stays unlocked across reloads) or **untrusted** (a machine you don't control: closing the tab signs out, and every reload asks for the passphrase), and give it a label like "Mac" or "Dev box".
 2. **Sign in** with email and password, then the 6-digit code from your authenticator app. The first sign-in sets the authenticator up by showing a QR code.
-3. **Unlock** with your passphrase. The very first unlock creates it. **A lost passphrase means all data is gone.**
+3. **Unlock** with your passphrase. The very first unlock creates it. **A lost passphrase means all data is gone.** On a trusted device a reload doesn't ask again until 2 days pass without use (see "Staying unlocked" below).
 4. **Send:**
    - Type and press Enter; Shift+Enter adds a new line. Markdown and code blocks render, and pasted code without fences is shown as code.
    - Paste a screenshot, drop files anywhere on the window, or use the paperclip. Dropped files are attached to the message; press Enter to send. Large images are re-encoded to WebP (JPEG on Safari) unless you tick "Send original".
 5. **Threads** are pinboards. The Inbox shows everything; a thread shows only what's pinned to it, and one item can be pinned to several. Sending while viewing a thread pins to it.
 6. **Expiry:** unpinned files expire after the retention period (30 days by default; also 7, 90 or forever, in Settings). Pinned files and text never expire. Whichever device is open deletes expired files: on unlock and every 6 hours.
-7. **Locking:** double-tap Esc, press Lock, or leave the app idle for 120 minutes (configurable). Content also blurs when the window loses focus.
+7. **Locking:** double-tap Esc, press Lock, or leave the app idle: 2 days on a trusted device, 120 minutes on an untrusted one (configurable in Settings). Content also blurs when the window loses focus.
 
 The pill next to the title shows **Live** (websocket), **Polling** (websocket blocked: checks every 2 s) or **Offline**.
 
@@ -24,7 +24,8 @@ The pill next to the title shows **Live** (websocket), **Polling** (websocket bl
 
 All encryption happens in the browser with WebCrypto (`src/core/`).
 
-- **Key:** passphrase → PBKDF2-SHA256, 600,000 iterations, random 16-byte salt → AES-GCM-256. The key is non-extractable and only held in memory. It is never stored on any device or server. A wrong passphrase is detected by decrypting `key_check`, a sealed known constant.
+- **Key:** passphrase → PBKDF2-SHA256, 600,000 iterations, random 16-byte salt → AES-GCM-256. The key is non-extractable. It never reaches any server, and on untrusted devices it is only held in memory. A wrong passphrase is detected by decrypting `key_check`, a sealed known constant.
+- **Staying unlocked (trusted devices only, issue #10):** after an unlock, the same non-extractable `CryptoKey` is kept in this browser's IndexedDB (`drop-keys`) with only the user id and the time of last use. Page script can use it to decrypt but can't read its bytes. A reload uses it instead of asking for the passphrase, if it's still fresh and still decrypts `key_check`. It's deleted on Lock, double-Esc, sign-out, switching the device to untrusted, turning off "Stay unlocked after reload" in Settings, and once the idle limit (2 days by default) passes with no input in any tab. **The trade-off:** while it's kept, anyone who can use this browser profile can open the vault without the passphrase, and the key is on disk in the browser's storage. Untrusted devices never keep it.
 - **Every encryption** uses a fresh random 96-bit IV and binds its context as additional authenticated data (AAD), so ciphertext can't be moved, swapped or reordered:
   - item envelope: `item:{id}:envelope`
   - file chunk: `item:{id}:chunk:{index}:{count}`

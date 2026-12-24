@@ -6,8 +6,9 @@ import { LiveSync } from '../backend/liveSync.ts'
 import { SupabaseBackend } from '../backend/supabaseBackend.ts'
 import type { DropSupabase } from '../backend/supabase.ts'
 import type { VaultMeta } from '../backend/vaultMeta.ts'
-import type { DevicePrefs } from '../prefs.ts'
-import { useDoubleEscape, useIdleLock } from '../session/locking.ts'
+import { remembersUnlock, type DevicePrefs } from '../prefs.ts'
+import { useActivityPing, useDoubleEscape, useIdleLock, type LockReason } from '../session/locking.ts'
+import { touchKey, TOUCH_EVERY_MS } from '../session/rememberedKey.ts'
 import { Vault, type Item, type Thread } from '../store/vault.ts'
 import { Composer, type ComposerHandle } from './Composer.tsx'
 import { ConfirmDialog, Lightbox, PinDialog, ThreadNameDialog } from './dialogs.tsx'
@@ -55,11 +56,12 @@ export function Unlocked({
   session: UnlockedSession
   prefs: DevicePrefs
   onPrefsChange: (p: DevicePrefs) => void
-  onLock: () => void
+  onLock: (reason?: LockReason) => void
   onSignOut: () => void
 }) {
-  useIdleLock(prefs.idleLockMinutes, onLock)
-  useDoubleEscape(onLock)
+  useIdleLock(prefs.idleLockMinutes, () => onLock('idle'))
+  useDoubleEscape(() => onLock('manual'))
+  useActivityPing(remembersUnlock(prefs), TOUCH_EVERY_MS, (now) => void touchKey(now))
 
   const prefsRef = useRef(prefs)
   useEffect(() => {
@@ -174,7 +176,7 @@ export function Unlocked({
         onRenameThread={(thread) => setDialog({ kind: 'rename-thread', thread })}
         onDeleteThread={(thread) => setDialog({ kind: 'delete-thread', thread })}
         onSettings={() => setDialog({ kind: 'settings' })}
-        onLock={onLock}
+        onLock={() => onLock('manual')}
         onSignOut={onSignOut}
       />
 

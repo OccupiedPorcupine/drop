@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { FileEnvelope } from '../core/envelope.ts'
-import { compressionSaving, fenceAsCode, formatBytes, formatExpiry, isInlineImage, looksLikeCode } from './format.ts'
+import { compressionSaving, describeMinutes, fenceAsCode, formatBytes, formatExpiry, isInlineImage, looksLikeCode } from './format.ts'
 
 describe('formatBytes', () => {
   it('uses sensible units', () => {
@@ -66,5 +66,15 @@ describe('fenceAsCode', () => {
   it('uses a fence longer than any backtick run inside', () => {
     expect(fenceAsCode('a ``` b')).toBe('````\na ``` b\n````')
     expect(fenceAsCode('plain')).toBe('```\nplain\n```')
+  })
+})
+
+describe('describeMinutes', () => {
+  it('uses the largest whole unit', () => {
+    expect(describeMinutes(2880)).toBe('2 days')
+    expect(describeMinutes(1440)).toBe('1 day')
+    expect(describeMinutes(120)).toBe('2 hours')
+    expect(describeMinutes(90)).toBe('90 minutes')
+    expect(describeMinutes(1)).toBe('1 minute')
   })
 })
