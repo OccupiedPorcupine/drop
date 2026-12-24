@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from 'react'
 
+export type LockReason = 'manual' | 'idle'
+
 export const DOUBLE_TAP_MS = 400
 const IDLE_CHECK_MS = 15_000
 const ACTIVITY_EVENTS = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart', 'scroll'] as const
@@ -53,6 +55,33 @@ export function useIdleLock(idleMinutes: number, onLock: () => void): void {
       window.clearInterval(timer)
     }
   }, [idleMinutes])
+}
+
+/**
+ * Calls `onActivity` on mount and then on input, at most once per `everyMs`.
+ * Trusted devices use it to record, across reloads, when the device was last used.
+ */
+export function useActivityPing(enabled: boolean, everyMs: number, onActivity: (now: number) => void): void {
+  const onActivityRef = useRef(onActivity)
+  useEffect(() => {
+    onActivityRef.current = onActivity
+  })
+
+  useEffect(() => {
+    if (!enabled) return
+    let last = Date.now()
+    onActivityRef.current(last)
+    const ping = () => {
+      const now = Date.now()
+      if (now - last < everyMs) return
+      last = now
+      onActivityRef.current(now)
+    }
+    for (const event of ACTIVITY_EVENTS) window.addEventListener(event, ping, { passive: true, capture: true })
+    return () => {
+      for (const event of ACTIVITY_EVENTS) window.removeEventListener(event, ping, { capture: true })
+    }
+  }, [enabled, everyMs])
 }
 
 /** Double-tap Esc locks instantly. */

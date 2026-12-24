@@ -24,12 +24,12 @@ export function DeviceSetupScreen({ onDone }: { onDone: (mode: DeviceMode, label
     {
       value: 'trusted',
       title: 'Trusted device',
-      body: 'My own Mac or phone. Stay signed in; the passphrase is still asked for every session.',
+      body: 'My own Mac or phone. Stays signed in, and stays unlocked across reloads until 2 days pass without use.',
     },
     {
       value: 'untrusted',
       title: 'Untrusted device',
-      body: 'A machine I don’t control. Closing the tab signs out completely.',
+      body: 'A machine I don’t control. Closing the tab signs out completely; every reload asks for the passphrase.',
     },
   ]
 
