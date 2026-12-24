@@ -74,3 +74,11 @@ export function fenceAsCode(text: string): string {
   const fence = '`'.repeat(longest + 1)
   return `${fence}\n${text}\n${fence}`
 }
+
+/** "2 days", "3 hours", "90 minutes". */
+export function describeMinutes(minutes: number): string {
+  const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`
+  if (minutes % 1440 === 0) return plural(minutes / 1440, 'day')
+  if (minutes % 60 === 0) return plural(minutes / 60, 'hour')
+  return plural(minutes, 'minute')
+}
