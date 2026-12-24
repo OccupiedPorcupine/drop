@@ -46,7 +46,7 @@ select is((pg_temp.last_message('cccccccc-0000-0000-0000-000000000001')).payload
 select is(
   (select array_agg(k order by k) from jsonb_object_keys(
      (pg_temp.last_message('cccccccc-0000-0000-0000-000000000001')).payload -> 'row') k),
-  array['chunk_count', 'created_at', 'envelope', 'expires_at', 'id', 'kind', 'size_bytes', 'updated_at'],
+  array['chunk_count', 'created_at', 'envelope', 'expires_at', 'id', 'kind', 'size_bytes', 'status', 'updated_at'],
   'the row carries exactly the columns the client reads (no user_id)');
 select ok(not ((pg_temp.last_message('cccccccc-0000-0000-0000-000000000002')).payload ? 'row'),
   'an envelope over 64 KiB is sent as an id only');

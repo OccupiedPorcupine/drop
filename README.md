@@ -15,7 +15,7 @@ A private, end-to-end encrypted drop box for moving text, snippets, screenshots 
    - Type and press Enter; Shift+Enter adds a new line. Markdown and code blocks render, and pasted code without fences is shown as code.
    - Paste a screenshot, drop files anywhere on the window, or use the paperclip. Dropped files are attached to the message; press Enter to send. Large images are re-encoded to WebP (JPEG on Safari) unless you tick "Send original".
 5. **Threads** are pinboards. The Inbox shows everything; a thread shows only what's pinned to it, and one item can be pinned to several. Sending while viewing a thread pins to it.
-6. **Expiry:** unpinned files expire after the retention period (30 days by default; also 7, 90 or forever, in Settings). Pinned files and text never expire. Whichever device is open deletes expired files: on unlock and every 6 hours.
+6. **Expiry:** unpinned files expire after the retention period (30 days by default; also 7, 90 or forever, in Settings). Pinned files and text never expire. Whichever device is open deletes expired files: on unlock and every 6 hours. It also removes uploads that were abandoned partway (untouched for 30 minutes).
 7. **Locking:** double-tap Esc, press Lock, or leave the app idle: 2 days on a trusted device, 120 minutes on an untrusted one (configurable in Settings). Content also blurs when the window loses focus.
 
 The pill next to the title shows **Live** (websocket), **Polling** (websocket blocked: checks every 2 s) or **Offline**.
@@ -41,6 +41,7 @@ All encryption happens in the browser with WebCrypto (`src/core/`).
 |---|---|
 | That an account exists, its email, and login and TOTP events | Supabase Auth |
 | When each item was created and updated, and when files expire | `items.created_at`, `updated_at`, `expires_at` |
+| That a file is being sent, and its final stored size, from the moment its upload starts (not when it finishes), and when it finishes | `items.status` (`uploading` → `ready`), `size_bytes`, `updated_at` |
 | Whether an item is text or a file | `items.kind` |
 | Sizes: envelope length (roughly the text length plus file-name length) and the exact file size after compression | `items.envelope`, `size_bytes`, `chunk_count`, Storage object sizes |
 | How many threads exist and which items are pinned to which | `threads`, `thread_items` |
@@ -73,6 +74,7 @@ Everything the backend needs lives in `supabase/migrations/`, so it can be rebui
 | `…000100_expiry_and_sync.sql` | file expiry computed in the database (on insert, pin, unpin and thread delete); `set_retention()`; the `sync_state` change counter that polling reads |
 | `…000200_expired_items.sql` | `expired_items()`: which files have expired, by the database's clock rather than the device's |
 | `…000100_broadcast_rows.sql` | triggers that broadcast each change, with the encrypted row, on the private topic `user:<uid>`; the `realtime.messages` policy that lets only that user, at `aal2`, receive it |
+| `…000200_upload_status.sql` | `items.status` (`uploading` → `ready`, never back); `stale_uploads()`: uploads untouched for 30 minutes, by the server's clock |
 
 Every RLS policy, on tables and on storage, requires the row (or the storage folder) to belong to the caller **and** the session to be `aal2` (password + TOTP). A password-only session can read or write nothing.
 
@@ -112,6 +114,7 @@ VITE_SUPABASE_KEY=sb_publishable_…
   - **`postgres_changes`:** id-only signals on a separate public channel; the app refetches the row by id. It's kept as a second path in case a broadcast is lost (`realtime.send` turns its errors into warnings and never fails the write). This channel decides Live vs Polling.
 
   Whichever arrives first is applied. The other is skipped by id and `updated_at` without a refetch, and a deleted id is never brought back by a late upsert. Either way, content is only trusted once it decrypts: the AAD binds every envelope to its id. The private channel joins after the other one. If it's refused (for example, before the migration is applied), the app carries on with `postgres_changes` alone and tries again at the next reconnect.
+- **Incoming files** show up on other devices as soon as the upload starts: the sender writes the encrypted row first as `uploading`, with the name and size inside the envelope, then uploads the chunks and marks it `ready`. Until then, other devices show "Receiving…" and offer no download. A long upload touches its row every 5 minutes, so one untouched for 30 minutes is treated as abandoned and cleaned up.
 - **Fallback:** if the websocket hasn't joined within 5 s, or drops 3 times in 2 minutes, the app polls. Every 2 s it reads one tiny row (`sync_state.version`, bumped by a trigger on every change). Only when that moves does it fetch rows changed since the last one it saw, plus a row count to notice deletes. It goes back to Live once the websocket has held for 30 s. While Live it still reads the counter every 15 s, so a socket that's connected but silent can't leave the view stale for long.
 - **Background tabs:** the Realtime heartbeat runs in a small Web Worker (`public/realtime-worker.js`, served from our own origin, allowed by `worker-src 'self'`). Hidden tabs throttle ordinary timers enough for the server to drop the socket, but worker timers keep going.
 - **Replacing a dead socket:** the app closes the socket and joins a fresh channel straight away, catching up and polling until it's back, when:

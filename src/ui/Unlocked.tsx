@@ -107,14 +107,17 @@ export function Unlocked({
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase()
     const filterThread = searching ? (searchThread === 'all' ? null : searchThread) : threadId
+    // Our own uploads in progress show as their upload card, not as the row.
+    const uploading = new Set(snap.uploads.map((u) => u.id))
     return snap.items.filter((item) => {
+      if (uploading.has(item.id)) return false
       if (filterThread && !snap.pins.get(item.id)?.has(filterThread)) return false
       if (!needle) return true
       if (item.kind === 'text') return item.text.toLowerCase().includes(needle)
       if (item.kind === 'file') return item.file.fileName.toLowerCase().includes(needle)
       return false
     })
-  }, [snap.items, snap.pins, query, searching, searchThread, threadId])
+  }, [snap.items, snap.pins, snap.uploads, query, searching, searchThread, threadId])
 
   const shown = visible.slice(0, limit)
   const uploadsHere = searching ? [] : snap.uploads.filter((u) => (threadId ? u.threadId === threadId : true))

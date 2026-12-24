@@ -12,15 +12,16 @@ const BUCKET = 'blobs'
 const PAGE = 1000
 /** Keep `id=in.(…)` URLs well under any proxy's URL limit. */
 const ID_BATCH = 100
-const ITEM_COLUMNS = 'id, created_at, updated_at, kind, envelope, chunk_count, size_bytes, expires_at'
+const ITEM_COLUMNS = 'id, created_at, updated_at, kind, envelope, chunk_count, size_bytes, expires_at, status'
 
 export type ItemsRow = Pick<
   Database['public']['Tables']['items']['Row'],
-  'id' | 'created_at' | 'updated_at' | 'kind' | 'envelope' | 'chunk_count' | 'size_bytes' | 'expires_at'
+  'id' | 'created_at' | 'updated_at' | 'kind' | 'envelope' | 'chunk_count' | 'size_bytes' | 'expires_at' | 'status'
 >
 
 export function toItem(row: ItemsRow): ItemRow {
   if (row.kind !== 'text' && row.kind !== 'file') throw new BackendError(`Unknown item kind: ${row.kind}`)
+  if (row.status !== 'uploading' && row.status !== 'ready') throw new BackendError(`Unknown item status: ${row.status}`)
   return {
     id: row.id,
     createdAt: row.created_at,
@@ -30,6 +31,7 @@ export function toItem(row: ItemsRow): ItemRow {
     chunkCount: row.chunk_count,
     sizeBytes: row.size_bytes,
     expiresAt: row.expires_at,
+    status: row.status,
   }
 }
 
@@ -141,9 +143,16 @@ export class SupabaseBackend implements Backend {
         envelope: toBytea(item.envelope),
         chunk_count: item.chunkCount,
         size_bytes: item.sizeBytes,
+        status: item.status ?? 'ready',
       })
       .select(ITEM_COLUMNS)
       .single()
+    check(error)
+    return toItem(data as ItemsRow)
+  }
+
+  async setItemStatus(id: string, status: ItemRow['status']): Promise<ItemRow> {
+    const { data, error } = await this.supabase.from('items').update({ status }).eq('id', id).select(ITEM_COLUMNS).single()
     check(error)
     return toItem(data as ItemsRow)
   }
@@ -156,6 +165,12 @@ export class SupabaseBackend implements Backend {
   /** Judged by the database's clock (expired_items()), never this device's. */
   async listExpiredItems(): Promise<{ id: string; chunkCount: number }[]> {
     const { data, error } = await this.supabase.rpc('expired_items')
+    check(error)
+    return (data ?? []).map((r) => ({ id: r.id, chunkCount: r.chunk_count }))
+  }
+
+  async listStaleUploads(): Promise<{ id: string; chunkCount: number }[]> {
+    const { data, error } = await this.supabase.rpc('stale_uploads')
     check(error)
     return (data ?? []).map((r) => ({ id: r.id, chunkCount: r.chunk_count }))
   }

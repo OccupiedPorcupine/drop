@@ -17,6 +17,10 @@ import { traceForget, traceMark, traceSignal } from '../debug/timing.ts'
 import { CLEANUP_INTERVAL_MS, runCleanup } from './cleanup.ts'
 
 export const MAX_TEXT_BYTES = 512 * 1024
+/** How often a long upload touches its row, so it's never taken for abandoned (30 min, server side). */
+const UPLOAD_TOUCH_MS = 5 * 60 * 1000
+/** Matches stale_uploads(): an 'uploading' row untouched this long was abandoned. */
+const STALL_MS = 30 * 60 * 1000
 const RETRY = { isRetryable }
 
 interface ItemBase {
@@ -40,6 +44,10 @@ export interface TextItem extends ItemBase {
 export interface FileItem extends ItemBase {
   kind: 'file'
   file: FileEnvelope
+  /** Its chunks are still uploading from another device: show it, but no download yet. */
+  receiving: boolean
+  /** Receiving, but untouched for 30 minutes when we read it: the upload was abandoned. */
+  stalled: boolean
 }
 
 /** A row that failed to decrypt or validate. Shown, never silently dropped. */
@@ -165,7 +173,8 @@ export class Vault {
     const items = [...this.items.values()].sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : -1))
     const threads = [...this.threads.values()].sort((a, b) => a.name.localeCompare(b.name))
     let usedBytes = 0
-    for (const item of items) usedBytes += item.sizeBytes
+    // Our own uploads in progress are counted once, as reserved space (reservedBytes).
+    for (const item of items) if (!this.uploads.has(item.id)) usedBytes += item.sizeBytes
     return {
       loaded: this.loaded,
       loadError: this.loadError,
@@ -213,13 +222,13 @@ export class Vault {
     try {
       const result = await runCleanup(this.backend)
       if (this.disposed) return
-      for (const id of result.expired) {
+      for (const id of [...result.expired, ...result.stale]) {
         this.items.delete(id)
         this.deletedIds.add(id)
         this.pins.delete(id)
         this.forgetImage(id)
       }
-      if (result.expired.length > 0) this.emit()
+      if (result.expired.length + result.stale.length > 0) this.emit()
     } catch {
       // Offline or similar: the next run (or the next unlock) tries again.
     }
@@ -430,7 +439,15 @@ export class Vault {
       const envelope = await openEnvelope(this.key, row.id, row.envelope)
       if (envelope.kind !== row.kind) throw new DropError('Item kind does not match its envelope')
       base.deviceLabel = envelope.deviceLabel
-      return envelope.kind === 'text' ? { ...base, kind: 'text', text: envelope.text } : { ...base, kind: 'file', file: envelope }
+      return envelope.kind === 'text'
+        ? { ...base, kind: 'text', text: envelope.text }
+        : {
+            ...base,
+            kind: 'file',
+            file: envelope,
+            receiving: row.status === 'uploading',
+            stalled: row.status === 'uploading' && Date.now() - Date.parse(row.updatedAt) > STALL_MS,
+          }
     } catch (e) {
       return { ...base, kind: 'broken', reason: describe(e) }
     }
@@ -532,8 +549,10 @@ export class Vault {
     options: { sendOriginal: boolean; threadId: string | null },
     signal: AbortSignal,
   ): Promise<void> {
-    let chunksMayExist = false
+    // Once the row exists, a failure must remove it and any chunks.
+    let rowWritten = false
     let chunkCount = 0
+    let touchTimer: number | undefined
     try {
       if (signal.aborted || this.disposed) throw new CancelledError()
       if (file.size > MAX_FILE_SIZE) throw new DropError(`${file.name} is over the ${formatBytes(MAX_FILE_SIZE)} limit`)
@@ -553,9 +572,27 @@ export class Vault {
         )
       }
 
+      // The sealed row goes first, as 'uploading', so other devices can show
+      // the file (name, size, "receiving…") while the chunks go up.
       chunkCount = prepared.chunkCount
-      chunksMayExist = true
       this.updateUpload(id, { stage: 'uploading', done: 0, total: prepared.stored.length })
+      const envelope = await sealEnvelope(this.key, id, prepared.envelope)
+      await this.backend.insertItem({
+        id,
+        kind: 'file',
+        envelope,
+        chunkCount: prepared.chunkCount,
+        sizeBytes: prepared.encryptedSize,
+        status: 'uploading',
+      })
+      rowWritten = true
+      if (options.threadId) {
+        await this.backend.pin(options.threadId, id).catch((e: unknown) => this.toastError(e, 'Couldn’t pin'))
+        this.addPinLocal(options.threadId, id)
+      }
+      // Keep the row from looking abandoned during a long upload (see stale_uploads()).
+      touchTimer = window.setInterval(() => void this.backend.setItemStatus(id, 'uploading').catch(() => {}), UPLOAD_TOUCH_MS)
+
       await uploadChunks(this.key, id, prepared, (i, ct, s) => this.backend.uploadChunk(id, i, ct, s), {
         signal,
         retry: RETRY,
@@ -563,25 +600,27 @@ export class Vault {
       })
 
       this.updateUpload(id, { stage: 'saving' })
-      const envelope = await sealEnvelope(this.key, id, prepared.envelope)
-      let row = await this.backend.insertItem({
-        id,
-        kind: 'file',
-        envelope,
-        chunkCount: prepared.chunkCount,
-        sizeBytes: prepared.encryptedSize,
-      })
-      chunksMayExist = false // the row owns them now
-      if (options.threadId) {
-        await this.backend.pin(options.threadId, id).catch((e: unknown) => this.toastError(e, 'Sent, but couldn’t pin'))
-        row = (await this.backend.getItem(id)) ?? row
-        this.addPinLocal(options.threadId, id)
-      }
+      window.clearInterval(touchTimer)
+      const row = await this.backend.setItemStatus(id, 'ready')
+      rowWritten = false // complete: nothing to undo
       if (!this.disposed) this.items.set(id, await this.decryptItem(row))
     } catch (e) {
       if (!(e instanceof CancelledError)) this.toastError(e, 'Upload failed')
-      if (chunksMayExist) await this.backend.removeChunks(id, chunkCount).catch(() => {})
+      if (rowWritten) {
+        // Chunks first, then the row (see deleteItem). If this fails too,
+        // retention cleanup sweeps it up once it's 30 minutes stale.
+        try {
+          await this.backend.removeChunks(id, chunkCount)
+          await this.backend.deleteItem(id)
+          this.deletedIds.add(id)
+          this.items.delete(id)
+          if (options.threadId) this.removePinLocal(options.threadId, id)
+        } catch {
+          // left for cleanup
+        }
+      }
     } finally {
+      window.clearInterval(touchTimer)
       this.uploads.delete(id)
       this.uploadControllers.delete(id)
       this.emit()
@@ -591,6 +630,7 @@ export class Vault {
   // --- reading files ------------------------------------------------
 
   async fetchFile(item: FileItem): Promise<DownloadedFile> {
+    if (item.receiving) throw new DropError('This file is still uploading')
     this.downloads.set(item.id, { done: 0, total: item.file.storedSize })
     this.emit()
     try {
