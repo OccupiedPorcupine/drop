@@ -2,7 +2,16 @@
 // downloads, and every action on them. Lives only in memory, under the
 // unlocked UI; locking discards the whole object (and the key with it).
 
-import type { Backend, ChangeSignal, ConnectionStatus, ItemRow, ThreadRow } from '../backend/types.ts'
+import {
+  ALL_AREAS,
+  NO_AREAS,
+  type Backend,
+  type ChangeSignal,
+  type ConnectionStatus,
+  type ItemRow,
+  type SyncAreas,
+  type ThreadRow,
+} from '../backend/types.ts'
 import type { RetentionDays, VaultMeta } from '../backend/vaultMeta.ts'
 import { STORAGE_LIMIT_BYTES } from '../config.ts'
 import { createBrowserImageCodec } from '../core/imageCodec.ts'
@@ -138,6 +147,8 @@ export class Vault {
   private catchUpAgain = false
   /** Why the next catch-up runs (timing logs only). */
   private catchUpReason = 'catch-up'
+  /** What the next catch-up refreshes: the union of everything asked for since the last one started. */
+  private catchUpAreas: SyncAreas = NO_AREAS
   private cleanupTimer: number | undefined
   private loadError: string | null = null
   private disposed = false
@@ -289,8 +300,10 @@ export class Vault {
    * deletes (ids are only listed when it disagrees), threads and pins.
    * Concurrent calls coalesce into one follow-up run.
    */
-  catchUp(reason = 'catch-up'): Promise<void> {
+  catchUp(reason = 'catch-up', areas: SyncAreas = ALL_AREAS): Promise<void> {
     this.catchUpReason = reason
+    const a = this.catchUpAreas
+    this.catchUpAreas = { items: a.items || areas.items, threads: a.threads || areas.threads, meta: a.meta || areas.meta }
     if (this.catchUpRunning) {
       this.catchUpAgain = true
       return this.catchUpRunning
@@ -308,20 +321,23 @@ export class Vault {
   }
 
   private async catchUpOnce(): Promise<void> {
+    const areas = this.catchUpAreas
+    this.catchUpAreas = NO_AREAS
     if (!this.loaded || this.lastSeen === null) return this.resync()
     const since = new Date(Date.parse(this.lastSeen) - 60_000).toISOString()
     const startedAt = performance.now()
     const reason = this.catchUpReason
+    // Only what moved (polling knows from the per-area counters); otherwise everything.
     const [rows, count, threadRows, pinRows, meta] = await Promise.all([
-      this.backend.listItems({ updatedSince: since }),
-      this.backend.countItems(),
-      this.backend.listThreads(),
-      this.backend.listPins(),
-      this.backend.getVaultMeta().catch(() => null),
+      areas.items ? this.backend.listItems({ updatedSince: since }) : null,
+      areas.items ? this.backend.countItems() : null,
+      areas.threads ? this.backend.listThreads() : null,
+      areas.threads ? this.backend.listPins() : null,
+      areas.meta ? this.backend.getVaultMeta().catch(() => null) : null,
     ])
     if (this.disposed) return
     let arrivedFromElsewhere = 0
-    for (const row of rows) {
+    for (const row of rows ?? []) {
       this.noteSeen(row.updatedAt)
       const known = this.items.get(row.id)
       if (known && !known.pending && known.updatedAt === row.updatedAt) continue
@@ -334,7 +350,7 @@ export class Vault {
       traceMark(row.id, 'decrypted')
     }
     const confirmed = [...this.items.values()].filter((i) => !i.pending).length
-    if (confirmed !== count) {
+    if (count !== null && confirmed !== count) {
       // Something was deleted elsewhere (or we're missing rows): reconcile by id.
       const ids = new Set(await this.backend.listItemIds())
       for (const [id, item] of this.items) {
@@ -351,9 +367,13 @@ export class Vault {
         this.items.set(row.id, await this.decryptItem(row))
       }
     }
-    this.threads = new Map(await Promise.all(threadRows.map(async (t) => [t.id, await this.decryptThread(t)] as const)))
-    this.pins = new Map()
-    for (const pin of pinRows) this.addPinLocal(pin.threadId, pin.itemId)
+    if (threadRows) {
+      this.threads = new Map(await Promise.all(threadRows.map(async (t) => [t.id, await this.decryptThread(t)] as const)))
+    }
+    if (pinRows) {
+      this.pins = new Map()
+      for (const pin of pinRows) this.addPinLocal(pin.threadId, pin.itemId)
+    }
     if (meta) this.retention = meta.retentionDays
     if (arrivedFromElsewhere > 0) this.maybeNotify()
     this.emit()
@@ -369,7 +389,7 @@ export class Vault {
     if (this.disposed) return
     switch (signal.table) {
       case 'all':
-        return this.catchUp(signal.reason)
+        return this.catchUp(signal.reason, signal.areas)
       case 'items': {
         if (signal.op === 'delete') {
           this.deletedIds.add(signal.id)

@@ -1,6 +1,6 @@
 import type { RealtimePostgresChangesPayload } from '@supabase/supabase-js'
 import { describe, expect, it } from 'vitest'
-import { fromBroadcast, LIVE_CHECK_MS, pollDue, toSignal } from './liveSync.ts'
+import { changedAreas, fromBroadcast, LIVE_CHECK_MS, pollDue, readCounters, toSignal } from './liveSync.ts'
 
 type Row = Record<string, unknown>
 
@@ -135,4 +135,35 @@ describe('fromBroadcast', () => {
     expect(fromBroadcast('nope')).toBeNull()
     expect(fromBroadcast(null)).toBeNull()
   })
+})
+
+describe('changedAreas', () => {
+  const at = (version: number, items: number, threads: number, meta: number) => ({ version, items, threads, meta })
+
+  it('is null when nothing moved', () => {
+    expect(changedAreas(at(5, 3, 1, 1), at(5, 3, 1, 1))).toBeNull()
+  })
+
+  it('names only the areas that moved', () => {
+    expect(changedAreas(at(5, 3, 1, 1), at(6, 4, 1, 1))).toEqual({ items: true, threads: false, meta: false })
+    expect(changedAreas(at(5, 3, 1, 1), at(7, 3, 2, 2))).toEqual({ items: false, threads: true, meta: true })
+  })
+
+  it('falls back to everything without per-area counters (before the migration)', () => {
+    expect(changedAreas({ version: 5 }, { version: 6 })).toEqual({ items: true, threads: true, meta: true })
+    expect(changedAreas({ version: 5 }, at(6, 1, 0, 0))).toEqual({ items: true, threads: true, meta: true })
+  })
+
+  it('falls back to everything if the total moved but no area did', () => {
+    expect(changedAreas(at(5, 3, 1, 1), at(6, 3, 1, 1))).toEqual({ items: true, threads: true, meta: true })
+  })
+})
+
+describe('readCounters', () => {
+  it('reads the counters, with or without the per-area columns', () => {
+    expect(readCounters({ version: 9, items_version: 4, threads_version: 3, meta_version: 2 })).toEqual(at(9, 4, 3, 2))
+    expect(readCounters({ version: 9 })).toEqual({ version: 9, items: undefined, threads: undefined, meta: undefined })
+    expect(readCounters(null)).toEqual({ version: 0 })
+  })
+  const at = (version: number, items: number, threads: number, meta: number) => ({ version, items, threads, meta })
 })
